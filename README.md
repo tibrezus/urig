@@ -74,7 +74,7 @@ A declarative registry covers 35 languages: zig, typescript, javascript, python,
 
 ## Status
 
-v0.1.0, unreleased. Scope: core graph, CLI, MCP, HTTP/WebUI, pi extension, generic extractor, findings. Direction: [roadmap](https://github.com/tibrezus/urig/wiki/explanation/roadmap). Design decisions: [decision records](https://github.com/tibrezus/urig/wiki/index).
+v0.1.0, unreleased. Scope: core graph, CLI, MCP, HTTP/WebUI, pi extension, generic extractor, findings. Direction: [roadmap](https://github.com/tibrezus/urig/wiki/explanation/roadmap). Design rationale lives in the living [explanation pages](https://github.com/tibrezus/urig/wiki/index) (edited in place as the design evolves).
 
 ## Documentation
 
@@ -84,11 +84,11 @@ v0.1.0, unreleased. Scope: core graph, CLI, MCP, HTTP/WebUI, pi extension, gener
 | [HTTP API](https://github.com/tibrezus/urig/wiki/reference/http-api) | HTTP API and embedded WebUI behind `urig serve` |
 | [MCP server](https://github.com/tibrezus/urig/wiki/reference/mcp) | MCP tools behind `urig mcp` |
 | [Graph schema](https://github.com/tibrezus/urig/wiki/reference/graph-schema) | URIG1 byte-level graph schema |
-| [Architecture](https://github.com/tibrezus/urig/wiki/explanation/architecture) | Module map, data flow, memory model, threat model |
+| [Architecture](https://github.com/tibrezus/urig/wiki/explanation/architecture) | Module map, data flow, memory model, format and WebUI rationale, threat model |
 | [Languages](https://github.com/tibrezus/urig/wiki/reference/languages) | Language table, extraction depth, how to add a language |
 | [TigerStyle rules](https://github.com/tibrezus/urig/wiki/reference/tigerstyle-rules) | Project style rules (TigerStyle adaptation) |
 | [Roadmap](https://github.com/tibrezus/urig/wiki/explanation/roadmap) | Milestones |
-| [decision records](https://github.com/tibrezus/urig/wiki/index) | Architecture decision records |
+| [Code extraction](https://github.com/tibrezus/urig/wiki/explanation/extraction) | How the registry-driven extractor works and why |
 
 ## License
 

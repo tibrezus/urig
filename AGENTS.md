@@ -39,14 +39,13 @@ feat: incremental sync (#12)
 ## Where docs live
 
 - Surface references, kept in sync with `src/` in the same PR that changes behavior: the wiki reference pages `reference/cli`, `reference/http-api`, `reference/mcp`, `reference/graph-schema` (byte layout of URIG1).
-- Project-level design lives in the GitHub wiki (https://github.com/tibrezus/urig/wiki): `explanation/architecture`, `explanation/tigerstyle`, `reference/languages`, `explanation/roadmap`, and the `explanation/adr-*` decision records (add a new numbered ADR instead of editing accepted ones). This repository keeps no `docs/` folder.
+- Project-level design lives in the GitHub wiki (https://github.com/tibrezus/urig/wiki): `explanation/architecture`, `explanation/extraction`, `explanation/tigerstyle`, `explanation/roadmap`, `reference/languages`. These are living pages: when a design decision changes, edit the page (and link to the section you changed) — the wiki git history preserves the older reasoning. There are no ADRs and no decision records. This repository keeps no `docs/` folder.
 
 ## What not to touch
 
 - `LICENSE`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `.gitignore`: maintainer-owned.
 - `.urig/` artifacts: generated, never commit.
 - Release tags (`v*`): maintainer-only; the tag push triggers `release.yml`.
-- Accepted ADRs: supersede with a new ADR, do not rewrite history.
 
 ## Honesty rule
 
