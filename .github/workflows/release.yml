@@ -49,7 +49,7 @@ jobs:
         run: tar czf "urig-${{ steps.version.outputs.version }}-aarch64-macos.tar.gz" -C zig-out/bin urig
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             urig-*.tar.gz
