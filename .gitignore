@@ -1,0 +1,8 @@
+# Zig
+.zig-cache/
+zig-out/
+# urig local index
+.urig/
+# editors / OS
+.DS_Store
+*.swp

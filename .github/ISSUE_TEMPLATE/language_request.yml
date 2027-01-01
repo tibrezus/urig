@@ -1,0 +1,65 @@
+name: Language request
+description: Ask for support of a language not yet in the registry (or deeper support for one).
+labels: [language-support]
+body:
+  - type: markdown
+    attributes:
+      value: v0.1 language support is a registry record consumed by the generic structural extractor. See [docs/languages.md](https://github.com/tibrezus/urig/blob/main/docs/languages.md).
+  - type: input
+    id: language
+    attributes:
+      label: Language
+      placeholder: "ocaml"
+    validations:
+      required: true
+  - type: textarea
+    id: extensions
+    attributes:
+      label: File extensions
+      placeholder: ".ml .mli"
+    validations:
+      required: true
+  - type: textarea
+    id: comments
+    attributes:
+      label: Comment syntax
+      placeholder: "(* ... *)"
+    validations:
+      required: true
+  - type: textarea
+    id: imports
+    attributes:
+      label: Import syntax examples
+      placeholder: |
+        open Module
+        let module M = ...
+    validations:
+      required: true
+  - type: textarea
+    id: symbols
+    attributes:
+      label: Symbol declaration keyword examples
+      description: Functions, types, classes, whatever declares a symbol in this language.
+      placeholder: |
+        let f x = ...
+        type t = ...
+        module M = struct ... end
+    validations:
+      required: true
+  - type: input
+    id: samples
+    attributes:
+      label: Sample repository or snippets
+      description: A public repo or a small snippet we can turn into a fixture.
+    validations:
+      required: false
+  - type: checkboxes
+    id: willingness
+    attributes:
+      label: Willingness
+      options:
+        - label: I can help test the extractor on this language's real-world code
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context

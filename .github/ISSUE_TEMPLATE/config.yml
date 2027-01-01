@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/tibrezus/urig/tree/main/docs
+    about: CLI, HTTP API, MCP, graph schema, architecture, languages, roadmap.
+  - name: Questions and usage help
+    url: https://github.com/tibrezus/urig/discussions
+    about: Ask before filing when you are not sure it is a bug.
+  - name: Security vulnerability
+    url: https://github.com/tibrezus/urig/security/advisories/new
+    about: Report privately via GitHub Security Advisories (see SECURITY.md). Do not open a public issue.
