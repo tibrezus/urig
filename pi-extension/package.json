@@ -1,0 +1,26 @@
+{
+  "name": "@tibrezus/pi-urig",
+  "version": "0.1.0",
+  "description": "pi coding agent extension that exposes the urig (Universal Repository Intelligence Graph) CLI as a single agent tool: overview, status, symbol search, callers/callees, impact, trace, cycles, dead code, findings, files, and diff brief.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tibrezus/urig.git",
+    "directory": "pi-extension"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "urig",
+    "code-intelligence",
+    "static-analysis"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "pi": {
+    "extensions": ["./index.js"]
+  }
+}
