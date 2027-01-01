@@ -1,0 +1,58 @@
+name: Bug report
+description: Something broke or behaves differently than documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Search existing issues first. Include exact commands and full output; redacted graphs are welcome.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: The command you ran and the full output, including the error message.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. urig index .
+        2. urig query foo --limit 5
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: input
+    id: urig-version
+    attributes:
+      label: urig version
+      description: "`urig --version` output or commit sha."
+    validations:
+      required: true
+  - type: input
+    id: zig-version
+    attributes:
+      label: Zig version
+      placeholder: "0.17.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - linux/amd64
+        - linux/arm64
+        - other (built from source)
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context

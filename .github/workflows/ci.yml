@@ -1,0 +1,80 @@
+name: CI
+
+# TigerBeetle-shaped testing: every test is deterministic, exercises the real
+# artifact, and runs in both Debug (safety checks) and ReleaseSafe (what
+# ships). No mocks, no network dependencies beyond loopback.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig fmt --check src build.zig
+
+  unit:
+    name: Unit (${{ matrix.optimize }})
+    strategy:
+      fail-fast: false
+      matrix:
+        optimize: [Debug, ReleaseSafe]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build test -Doptimize=${{ matrix.optimize }}
+
+  integration:
+    name: Integration (ReleaseSafe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build -Doptimize=ReleaseSafe
+      - run: bash tests/integration.sh ./zig-out/bin/urig
+
+  static:
+    name: Static binary (x86_64-linux-musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build static release
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl
+      - name: Assert zero dynamic dependencies
+        run: |
+          file zig-out/bin/urig | tee /tmp/file.txt
+          grep -q "statically linked" /tmp/file.txt
+      - name: Integration suite against the static binary
+        run: bash tests/integration.sh ./zig-out/bin/urig
+
+  cross-compile:
+    name: Cross-compile (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-musl, x86_64-macos, aarch64-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }}
