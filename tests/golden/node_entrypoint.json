@@ -1,0 +1,1 @@
+{"name":"defaultExport","kind":"fn","file":"src/default_export.js","line":1,"line_end":1,"scope":null,"flags":["exported","entrypoint"],"sig":"export default function defaultExport() {}","callers":[],"callees":[],"members":[]}

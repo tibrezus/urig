@@ -8,27 +8,9 @@ const memory = @import("memory.zig");
 const query = @import("query.zig");
 const findings = @import("findings.zig");
 const lang = @import("lang.zig");
+const json = @import("json.zig");
 
 pub const response_cap: usize = 512 * 1024;
-
-fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
-    try w.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            else => {
-                if (c < 0x20) {
-                    try w.print("\\u{x:0>4}", .{c});
-                } else try w.writeByte(c);
-            },
-        }
-    }
-    try w.writeByte('"');
-}
 
 fn langName(id: u8) []const u8 {
     for (lang.specs) |*s| {
@@ -197,11 +179,11 @@ fn apiStatus(arena: *memory.FixedArena, w: *std.Io.Writer, rt: *query.Runtime) !
     });
     if (g.metaValue("generator")) |v| {
         try w.writeAll(",\"generator\":");
-        try writeJsonString(w, v);
+        try json.writeString(w, v);
     }
     if (g.metaValue("root")) |v| {
         try w.writeAll(",\"root\":");
-        try writeJsonString(w, v);
+        try json.writeString(w, v);
     }
     try w.writeByte('}');
 }
@@ -221,7 +203,7 @@ fn apiOverview(arena: *memory.FixedArena, w: *std.Io.Writer, rt: *query.Runtime)
         if (!first) try w.writeByte(',');
         first = false;
         try w.print("{{\"name\":", .{});
-        try writeJsonString(w, langName(@intCast(id)));
+        try json.writeString(w, langName(@intCast(id)));
         try w.print(",\"files\":{d}}}", .{c});
     }
     try w.writeAll("],\"components\":[");
@@ -246,7 +228,7 @@ fn apiOverview(arena: *memory.FixedArena, w: *std.Io.Writer, rt: *query.Runtime)
     for (comps.items[0..@min(comps.items.len, 40)], 0..) |c, i| {
         if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
-        try writeJsonString(w, c.name);
+        try json.writeString(w, c.name);
         try w.print(",\"files\":{d},\"symbols\":{d}}}", .{ c.files, c.symbols });
     }
     const rep = findings.Report.compute(rt);
@@ -265,7 +247,7 @@ fn apiFindings(arena: *memory.FixedArena, w: *std.Io.Writer, rt: *query.Runtime)
         try w.writeByte('[');
         for (cyc, 0..) |fi, k| {
             if (k > 0) try w.writeByte(',');
-            try writeJsonString(w, g.str(g.files[fi].path));
+            try json.writeString(w, g.str(g.files[fi].path));
         }
         try w.writeByte(']');
     }
@@ -274,20 +256,20 @@ fn apiFindings(arena: *memory.FixedArena, w: *std.Io.Writer, rt: *query.Runtime)
         if (i > 0) try w.writeByte(',');
         const s = g.symbols[idx];
         try w.writeAll("{\"name\":");
-        try writeJsonString(w, g.str(s.name));
+        try json.writeString(w, g.str(s.name));
         try w.writeAll(",\"file\":");
-        try writeJsonString(w, g.str(g.files[s.file].path));
+        try json.writeString(w, g.str(g.files[s.file].path));
         try w.print(",\"line\":{d}}}", .{s.line});
     }
     try w.writeAll("],\"dups\":[");
     for (rep.dups, 0..) |d, i| {
         if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
-        try writeJsonString(w, d.name);
+        try json.writeString(w, d.name);
         try w.print(",\"occurrences\":{d},\"first\":", .{d.occurrences});
-        try writeJsonString(w, g.str(g.files[d.first_file].path));
+        try json.writeString(w, g.str(g.files[d.first_file].path));
         try w.writeAll(",\"other\":");
-        try writeJsonString(w, g.str(g.files[d.other_file].path));
+        try json.writeString(w, g.str(g.files[d.other_file].path));
         try w.writeByte('}');
     }
     try w.writeAll("],\"god_files\":[");
@@ -295,7 +277,7 @@ fn apiFindings(arena: *memory.FixedArena, w: *std.Io.Writer, rt: *query.Runtime)
         if (i > 0) try w.writeByte(',');
         const f = g.files[fi];
         try w.writeAll("{\"path\":");
-        try writeJsonString(w, g.str(f.path));
+        try json.writeString(w, g.str(f.path));
         try w.print(",\"symbols\":{d},\"lines\":{d}}}", .{ f.sym_count, f.lines });
     }
     try w.writeAll("],\"big_files\":[");
@@ -303,27 +285,27 @@ fn apiFindings(arena: *memory.FixedArena, w: *std.Io.Writer, rt: *query.Runtime)
         if (i > 0) try w.writeByte(',');
         try w.writeByte('{');
         try w.writeAll("\"path\":");
-        try writeJsonString(w, g.str(g.files[fi].path));
+        try json.writeString(w, g.str(g.files[fi].path));
         try w.print(",\"lines\":{d}}}", .{g.files[fi].lines});
     }
     try w.writeAll("],\"hubs_in\":[");
     for (rep.hubs_in, 0..) |idx, i| {
         if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
-        try writeJsonString(w, g.str(g.symbols[idx].name));
+        try json.writeString(w, g.str(g.symbols[idx].name));
         try w.print(",\"callers\":{d}}}", .{rt.callersOf(idx).len});
     }
     try w.writeAll("],\"hubs_out\":[");
     for (rep.hubs_out, 0..) |idx, i| {
         if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
-        try writeJsonString(w, g.str(g.symbols[idx].name));
+        try json.writeString(w, g.str(g.symbols[idx].name));
         try w.print(",\"callees\":{d}}}", .{rt.calleesOf(idx).len});
     }
     try w.writeAll("],\"no_test_components\":[");
     for (rep.no_test_components, 0..) |c, i| {
         if (i > 0) try w.writeByte(',');
-        try writeJsonString(w, c);
+        try json.writeString(w, c);
     }
     try w.writeAll("]}");
 }
@@ -335,9 +317,9 @@ fn apiFiles(w: *std.Io.Writer, req: Req, rt: *query.Runtime) !void {
     for (g.files[0..@min(g.files.len, limit)], 0..) |f, i| {
         if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"path\":");
-        try writeJsonString(w, g.str(f.path));
+        try json.writeString(w, g.str(f.path));
         try w.print(",\"lang\":", .{});
-        try writeJsonString(w, langName(f.lang));
+        try json.writeString(w, langName(f.lang));
         try w.print(",\"lines\":{d},\"bytes\":{d},\"symbols\":{d}}}", .{ f.lines, f.bytes, f.sym_count });
     }
     try w.writeByte(']');
@@ -350,19 +332,19 @@ fn apiSearch(arena: *memory.FixedArena, w: *std.Io.Writer, req: Req, rt: *query.
     const res = rt.search(q, limit);
     const g = &rt.g;
     try w.writeAll("{\"query\":");
-    try writeJsonString(w, q);
+    try json.writeString(w, q);
     try w.writeAll(",\"results\":[");
     for (res, 0..) |idx, i| {
         if (i > 0) try w.writeByte(',');
         const s = g.symbols[idx];
         try w.writeAll("{\"name\":");
-        try writeJsonString(w, g.str(s.name));
+        try json.writeString(w, g.str(s.name));
         try w.writeAll(",\"kind\":");
-        try writeJsonString(w, graph.Graph.kindName(s.kind));
+        try json.writeString(w, graph.Graph.kindName(s.kind));
         try w.writeAll(",\"file\":");
-        try writeJsonString(w, g.str(g.files[s.file].path));
+        try json.writeString(w, g.str(g.files[s.file].path));
         try w.print(",\"line\":{d},\"sig\":", .{s.line});
-        try writeJsonString(w, g.str(s.sig));
+        try json.writeString(w, g.str(s.sig));
         try w.writeByte('}');
     }
     try w.writeAll("]}");
@@ -378,29 +360,29 @@ fn apiNode(arena: *memory.FixedArena, w: *std.Io.Writer, req: Req, rt: *query.Ru
     const g = &rt.g;
     const s = g.symbols[idx];
     try w.writeAll("{\"name\":");
-    try writeJsonString(w, g.str(s.name));
+    try json.writeString(w, g.str(s.name));
     try w.writeAll(",\"kind\":");
-    try writeJsonString(w, graph.Graph.kindName(s.kind));
+    try json.writeString(w, graph.Graph.kindName(s.kind));
     try w.writeAll(",\"file\":");
-    try writeJsonString(w, g.str(g.files[s.file].path));
+    try json.writeString(w, g.str(g.files[s.file].path));
     try w.print(",\"line\":{d},\"sig\":", .{s.line});
-    try writeJsonString(w, g.str(s.sig));
+    try json.writeString(w, g.str(s.sig));
     try w.writeAll(",\"callers\":[");
     for (rt.callersOf(idx), 0..) |c, i| {
         if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
-        try writeJsonString(w, g.str(g.symbols[c].name));
+        try json.writeString(w, g.str(g.symbols[c].name));
         try w.writeAll(",\"file\":");
-        try writeJsonString(w, g.str(g.files[g.symbols[c].file].path));
+        try json.writeString(w, g.str(g.files[g.symbols[c].file].path));
         try w.print(",\"line\":{d}}}", .{g.symbols[c].line});
     }
     try w.writeAll("],\"callees\":[");
     for (rt.calleesOf(idx), 0..) |c, i| {
         if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
-        try writeJsonString(w, g.str(g.symbols[c].name));
+        try json.writeString(w, g.str(g.symbols[c].name));
         try w.writeAll(",\"file\":");
-        try writeJsonString(w, g.str(g.files[g.symbols[c].file].path));
+        try json.writeString(w, g.str(g.files[g.symbols[c].file].path));
         try w.print(",\"line\":{d}}}", .{g.symbols[c].line});
     }
     try w.writeAll("]}");
@@ -420,9 +402,9 @@ fn apiRefs(arena: *memory.FixedArena, w: *std.Io.Writer, req: Req, rt: *query.Ru
         if (i > 0) try w.writeByte(',');
         const s = g.symbols[c];
         try w.writeAll("{\"name\":");
-        try writeJsonString(w, g.str(s.name));
+        try json.writeString(w, g.str(s.name));
         try w.writeAll(",\"file\":");
-        try writeJsonString(w, g.str(g.files[s.file].path));
+        try json.writeString(w, g.str(g.files[s.file].path));
         try w.print(",\"line\":{d}}}", .{s.line});
     }
     try w.writeByte(']');
@@ -436,15 +418,15 @@ fn apiImpact(arena: *memory.FixedArena, w: *std.Io.Writer, req: Req, rt: *query.
         return;
     };
     const g = &rt.g;
-    const res = rt.impact(idx);
+    const res = rt.impact(idx).refs;
     try w.writeByte('[');
     for (res, 0..) |c, i| {
         if (i > 0) try w.writeByte(',');
         const s = g.symbols[c];
         try w.writeAll("{\"name\":");
-        try writeJsonString(w, g.str(s.name));
+        try json.writeString(w, g.str(s.name));
         try w.writeAll(",\"file\":");
-        try writeJsonString(w, g.str(g.files[s.file].path));
+        try json.writeString(w, g.str(g.files[s.file].path));
         try w.print(",\"line\":{d}}}", .{s.line});
     }
     try w.writeByte(']');
@@ -459,7 +441,7 @@ fn apiCycles(w: *std.Io.Writer, rt: *query.Runtime) !void {
         try w.writeByte('[');
         for (cyc, 0..) |fi, k| {
             if (k > 0) try w.writeByte(',');
-            try writeJsonString(w, g.str(g.files[fi].path));
+            try json.writeString(w, g.str(g.files[fi].path));
         }
         try w.writeByte(']');
     }
@@ -473,28 +455,17 @@ fn apiDead(arena: *memory.FixedArena, w: *std.Io.Writer, req: Req, rt: *query.Ru
     var count: usize = 0;
     try w.writeByte('[');
     for (g.symbols, 0..) |s, idx| {
-        if (rt.callersOf(@intCast(idx)).len > 0) continue;
-        if (s.flags & graph.SymbolFlags.is_test != 0) continue;
-        const name = g.str(s.name);
-        if (isEntryName(name)) continue;
+        if (!findings.isDeadExport(rt, @intCast(idx))) continue;
         if (count >= limit) break;
         if (count > 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
-        try writeJsonString(w, name);
+        try json.writeString(w, g.str(s.name));
         try w.writeAll(",\"file\":");
-        try writeJsonString(w, g.str(g.files[s.file].path));
+        try json.writeString(w, g.str(g.files[s.file].path));
         try w.print(",\"line\":{d}}}", .{s.line});
         count += 1;
     }
     try w.writeByte(']');
-}
-
-fn isEntryName(name: []const u8) bool {
-    const entries = [_][]const u8{ "main", "_start", "WinMain", "init", "deinit", "constructor", "destructor" };
-    for (entries) |e| {
-        if (std.mem.eql(u8, e, name)) return true;
-    }
-    return false;
 }
 
 fn apiGraph(w: *std.Io.Writer, req: Req, rt: *query.Runtime) !void {
@@ -531,9 +502,9 @@ fn apiGraph(w: *std.Io.Writer, req: Req, rt: *query.Runtime) !void {
         const s = g.symbols[idx];
         try w.writeAll("{\"id\":");
         try w.print("{d},\"name\":", .{idx});
-        try writeJsonString(w, g.str(s.name));
+        try json.writeString(w, g.str(s.name));
         try w.writeAll(",\"file\":");
-        try writeJsonString(w, g.str(g.files[s.file].path));
+        try json.writeString(w, g.str(g.files[s.file].path));
         try w.print(",\"degree\":{d}}}", .{rt.callersOf(idx).len + rt.calleesOf(idx).len});
     }
     try w.writeAll("],\"edges\":[");

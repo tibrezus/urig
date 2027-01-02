@@ -1,0 +1,1 @@
+{"limit":20,"total":3,"truncated":false,"dead":[{"name":"deadExport","kind":"fn","file":"src/alpha.zig","line":11},{"name":"helper","kind":"fn","file":"src/shapes.zig","line":22},{"name":"orphan","kind":"fn","file":"src/shapes.zig","line":24}]}

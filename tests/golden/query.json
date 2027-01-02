@@ -1,0 +1,1 @@
+{"query":"init","limit":5,"total":1,"truncated":false,"results":[{"name":"init","kind":"fn","file":"src/shapes.zig","line":7,"line_end":9,"scope":"Point","flags":["exported"],"sig":"pub fn init(coord_x: i32, coord_y: i32) Point {"}]}

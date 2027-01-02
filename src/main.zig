@@ -10,6 +10,10 @@ pub const findings = @import("findings.zig");
 pub const cli = @import("cli.zig");
 pub const server = @import("server.zig");
 pub const mcp = @import("mcp.zig");
+pub const sort = @import("sort.zig");
+pub const zig = @import("zig.zig");
+pub const args = @import("args.zig");
+pub const json = @import("json.zig");
 
 pub fn main(init: std.process.Init) !u8 {
     var arena = memory.FixedArena.init(memory.default_capacity) catch {

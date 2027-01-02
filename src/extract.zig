@@ -10,6 +10,8 @@ const graph = @import("graph.zig");
 const builder = @import("builder.zig");
 const lang = @import("lang.zig");
 const memory = @import("memory.zig");
+const sort = @import("sort.zig");
+const zig = @import("zig.zig");
 
 pub const max_file_bytes: usize = 4 * 1024 * 1024;
 pub const max_total_source_bytes: u64 = 512 * 1024 * 1024;
@@ -51,6 +53,9 @@ pub const ScanStats = struct {
     files_indexed: u32 = 0,
     files_skipped: u32 = 0,
     files_unknown: u32 = 0,
+    /// .zig files that fell back to the structural extractor (budget,
+    /// spawn failure or syntax errors). Printed only when non-zero.
+    files_structural_fallback: u32 = 0,
     /// Directories below the index root that were pruned by a scope rule
     /// (skip list, hidden, fixture) or because they are nested repositories.
     dirs_excluded: u32 = 0,
@@ -59,8 +64,294 @@ pub const ScanStats = struct {
     lang_mask: u64 = 0,
 };
 
-const RawImport = struct { from_file: u32, target: graph.Str };
+const RawImport = struct {
+    from_file: u32,
+    target: graph.Str,
+    via_zig: bool = false, // resolved with the Zig path rules, not basename
+};
 const FileBuf = struct { file: u32, cleaned: []const u8 };
+
+/// Zig AST path scope records (global symbol ids, interned strings — the
+/// per-file scratch they were parsed from is reused for the next file).
+/// One binding per import-alias SYMBOL: container-scoped aliases of the
+/// same name keep their own targets.
+const ZigBindingSym = struct { alias_sym: u32, target: graph.Str };
+const ZigCallSym = struct {
+    caller: u32,
+    scope: u32, // nearest container, graph.no_parent at file root
+    owner: u32, // fn whose locals shadow bare names
+    segs: [zig.max_chain_segs]graph.Str,
+    nseg: u8,
+};
+const ZigLocalSym = struct { owner: u32, name: graph.Str };
+const ZigRefSym = struct { caller: u32, scope: u32, owner: u32, name: graph.Str };
+
+/// Emits one parsed Zig file into the builder. Split from Scan so tests
+/// can drive the AST path (and the resolver below) without an index walk.
+const ZigEmitter = struct {
+    alloc: std.mem.Allocator,
+    b: *builder.Builder,
+    raw_imports: ?*std.ArrayList(RawImport) = null, // null: caller ignores edges
+    bindings: std.ArrayList(ZigBindingSym) = .empty,
+    calls: std.ArrayList(ZigCallSym) = .empty,
+    locals: std.ArrayList(ZigLocalSym) = .empty,
+    refs: std.ArrayList(ZigRefSym) = .empty,
+
+    /// AST extraction for one .zig file. True when the graph now carries
+    /// the file's AST symbols and scope facts; false when the structural
+    /// extractor must handle it (nesting guard, syntax errors, oversized,
+    /// parse OOM, scratch exhaustion).
+    fn emitFile(self: *ZigEmitter, file_idx: u32, content: []const u8, scratch: []u8) !bool {
+        std.debug.assert(content.len > 0); // indexFile never sees empty files
+        if (content.len > zig.max_parse_bytes) return false;
+        if (content.len + 1 > scratch.len) return false;
+        // NUL-terminated source the parser requires; collected names point
+        // into it only until the emit loop interns them into the table.
+        @memcpy(scratch[0..content.len], content);
+        scratch[content.len] = 0;
+        const zsrc: [:0]const u8 = scratch[0..content.len :0];
+        var fba = std.heap.FixedBufferAllocator.init(scratch[content.len + 1 ..]);
+        const coll = zig.collect(fba.allocator(), zsrc) orelse return false;
+
+        const sym_start: u32 = @intCast(self.b.symbols.items.len);
+        // Per-file scratch list on the same FBA the parser used: dies with
+        // the file instead of leaking into the arena like self.alloc would.
+        var bind_slots: std.ArrayList(u32) = .empty;
+        for (coll.symbols, 0..) |rs, slot| {
+            if (rs.kind == @backingInt(graph.Kind.module_def)) {
+                bind_slots.append(fba.allocator(), @intCast(slot)) catch return error.OutOfMemory;
+            }
+        }
+        std.debug.assert(bind_slots.items.len == coll.bindings.len); // paired in order
+        try self.emitSymbols(file_idx, sym_start, coll.symbols);
+        try self.emitScopeFacts(sym_start, coll, bind_slots.items);
+        self.b.files.items[file_idx].sym_start = sym_start;
+        self.b.files.items[file_idx].sym_count = @intCast(self.b.symbols.items.len - sym_start);
+        return true;
+    }
+
+    /// Slot-ordered symbol records; parents map from slots to global ids.
+    fn emitSymbols(self: *ZigEmitter, file_idx: u32, sym_start: u32, raws: []const zig.RawSym) !void {
+        for (raws) |rs| {
+            std.debug.assert(rs.parent_slot == graph.no_parent or rs.parent_slot < raws.len);
+            _ = try self.b.addSymbol(.{
+                .name = try self.b.intern(rs.name),
+                .sig = try self.b.intern(rs.sig),
+                .file = file_idx,
+                .line = rs.line,
+                .line_end = rs.line_end,
+                .parent = if (rs.parent_slot == graph.no_parent) graph.no_parent else sym_start + rs.parent_slot,
+                .kind = rs.kind,
+                .flags = rs.flags,
+            });
+        }
+    }
+
+    /// Intern and append bindings (also as raw imports for resolveImports),
+    /// calls, references and locals. Scratch-backed slices die here; only
+    /// interned Strs survive.
+    fn emitScopeFacts(self: *ZigEmitter, sym_start: u32, coll: zig.Collection, bind_slots: []const u32) !void {
+        std.debug.assert(bind_slots.len == coll.bindings.len);
+        for (coll.bindings, bind_slots) |bnd, slot| {
+            const target = try self.b.intern(bnd.target);
+            // External module names (`std`, `builtin`, `root`, plain module
+            // names) never resolve inside the tree: drop entirely.
+            if (!zig.isPathTarget(bnd.target)) continue;
+            if (self.raw_imports) |ri| {
+                if (ri.items.len < 200_000) {
+                    try ri.append(self.alloc, .{ .from_file = self.b.symbols.items[sym_start + slot].file, .target = target, .via_zig = true });
+                }
+            }
+            try self.bindings.append(self.alloc, .{ .alias_sym = sym_start + slot, .target = target });
+        }
+        for (coll.calls) |call| {
+            std.debug.assert(call.nseg >= 1 and call.nseg <= zig.max_chain_segs);
+            var zc: ZigCallSym = .{
+                .caller = sym_start + call.caller_slot,
+                .scope = if (call.scope_slot == graph.no_parent) graph.no_parent else sym_start + call.scope_slot,
+                .owner = sym_start + call.owner_slot,
+                .segs = @splat(graph.Str.empty),
+                .nseg = call.nseg,
+            };
+            for (0..call.nseg) |k| zc.segs[k] = try self.b.intern(call.segs[k]);
+            try self.calls.append(self.alloc, zc);
+        }
+        for (coll.refs) |ref| {
+            const name = try self.b.intern(ref.name);
+            try self.refs.append(self.alloc, .{
+                .caller = sym_start + ref.owner_slot,
+                .scope = if (ref.scope_slot == graph.no_parent) graph.no_parent else sym_start + ref.scope_slot,
+                .owner = sym_start + ref.owner_slot,
+                .name = name,
+            });
+        }
+        for (coll.locals) |local| {
+            const name = try self.b.intern(local.name);
+            try self.locals.append(self.alloc, .{ .owner = sym_start + local.owner_slot, .name = name });
+        }
+        // In-body and stray `@import("path.zig")` targets keep their edges.
+        if (self.raw_imports) |ri| {
+            for (coll.imports) |target| {
+                if (!zig.isPathTarget(target)) continue;
+                if (ri.items.len >= 200_000) break;
+                const ts = try self.b.intern(target);
+                try ri.append(self.alloc, .{ .from_file = self.b.symbols.items[sym_start].file, .target = ts, .via_zig = true });
+            }
+        }
+    }
+};
+
+/// Per-scope name index entry: first symbol of each useful kind in
+/// declaration order. `none` marks absence.
+const ZigCandidates = struct {
+    any: u32 = zig_none,
+    callable: u32 = zig_none, // fn_def | const_def | module_def
+    fn_def: u32 = zig_none,
+    container_type: u32 = zig_none, // type_def carrying the container flag
+    module: u32 = zig_none, // import-alias module_def
+};
+
+const zig_none: u32 = std.math.maxInt(u32);
+
+/// Bucketed, linear-time resolver for the Zig AST scope facts (finding 9):
+/// symbols indexed once by (file, parent, name), locals grouped by owner,
+/// alias targets per module symbol — every lookup is a hash probe, so the
+/// whole pass is O(symbols + calls + refs + locals).
+const ZigResolver = struct {
+    b: *builder.Builder,
+    zig_paths: *const std.StringHashMap(u32),
+    scopes: std.AutoHashMap(u64, u32), // (file << 32) | parent -> table slot
+    tables: std.ArrayList(std.StringHashMap(ZigCandidates)),
+    locals: std.AutoHashMap(u32, std.StringHashMap(void)),
+    alias_targets: std.AutoHashMap(u32, u32),
+
+    fn init(alloc: std.mem.Allocator, b: *builder.Builder, zig_paths: *const std.StringHashMap(u32)) ZigResolver {
+        return .{
+            .b = b,
+            .zig_paths = zig_paths,
+            .scopes = std.AutoHashMap(u64, u32).init(alloc),
+            .tables = .empty,
+            .locals = std.AutoHashMap(u32, std.StringHashMap(void)).init(alloc),
+            .alias_targets = std.AutoHashMap(u32, u32).init(alloc),
+        };
+    }
+
+    /// One linear pass over all symbols: first-wins per name and kind.
+    fn indexSymbols(self: *ZigResolver, alloc: std.mem.Allocator) !void {
+        for (self.b.symbols.items, 0..) |s, idx| {
+            std.debug.assert(s.parent == graph.no_parent or s.parent < idx); // emission order
+            const key = (@as(u64, s.file) << 32) | s.parent;
+            const gop = try self.scopes.getOrPut(key);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = @intCast(self.tables.items.len);
+                try self.tables.append(alloc, std.StringHashMap(ZigCandidates).init(alloc));
+            }
+            const table = &self.tables.items[gop.value_ptr.*];
+            const name = self.b.slice(s.name);
+            std.debug.assert(name.len > 0); // emitted symbols are named
+            const entry = try table.getOrPut(name);
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            const c = entry.value_ptr;
+            if (c.any == zig_none) c.any = @intCast(idx);
+            if (c.callable == zig_none and (s.kind == @backingInt(graph.Kind.fn_def) or
+                s.kind == @backingInt(graph.Kind.const_def) or s.kind == @backingInt(graph.Kind.module_def))) c.callable = @intCast(idx);
+            if (c.fn_def == zig_none and s.kind == @backingInt(graph.Kind.fn_def)) c.fn_def = @intCast(idx);
+            if (c.container_type == zig_none and s.kind == @backingInt(graph.Kind.type_def) and
+                s.flags & graph.SymbolFlags.container != 0) c.container_type = @intCast(idx);
+            if (c.module == zig_none and s.kind == @backingInt(graph.Kind.module_def)) c.module = @intCast(idx);
+        }
+    }
+
+    /// Locals grouped by owning fn: one probe per shadow check.
+    fn indexLocals(self: *ZigResolver, items: []const ZigLocalSym, alloc: std.mem.Allocator) !void {
+        for (items) |zl| {
+            const gop = try self.locals.getOrPut(zl.owner);
+            if (!gop.found_existing) gop.value_ptr.* = std.StringHashMap(void).init(alloc);
+            try gop.value_ptr.put(self.b.slice(zl.name), {});
+        }
+    }
+
+    /// Resolve each alias symbol's target file through the Zig path
+    /// rules; unresolvable aliases simply have no entry.
+    fn indexAliases(self: *ZigResolver, items: []const ZigBindingSym) !void {
+        for (items) |zb| {
+            std.debug.assert(zb.alias_sym < self.b.symbols.items.len);
+            const file = self.b.symbols.items[zb.alias_sym].file;
+            const from_path = self.b.slice(self.b.files.items[file].path);
+            const to = resolveZigTarget(self.zig_paths, from_path, self.b.slice(zb.target)) orelse continue;
+            try self.alias_targets.put(zb.alias_sym, to);
+        }
+    }
+
+    fn candidates(self: *ZigResolver, file: u32, parent: u32, name: []const u8) ZigCandidates {
+        const key = (@as(u64, file) << 32) | parent;
+        const slot = self.scopes.get(key) orelse return .{};
+        const table = &self.tables.items[slot];
+        std.debug.assert(slot < self.tables.items.len);
+        return table.get(name) orelse .{};
+    }
+
+    fn isLocal(self: *ZigResolver, owner: u32, name: []const u8) bool {
+        const set = self.locals.get(owner) orelse return false;
+        return set.contains(name);
+    }
+
+    /// Walk the caller's container chain outward (fn scope -> file root)
+    /// for a module_def child named `name`; return its target file.
+    fn aliasFileFor(self: *ZigResolver, caller_file: u32, scope: u32, name: []const u8) ?u32 {
+        var cur = scope;
+        var hops: u32 = 0;
+        while (hops <= zig.max_container_frames) : (hops += 1) {
+            const c = self.candidates(caller_file, cur, name);
+            if (c.module != zig_none) return self.alias_targets.get(c.module);
+            if (cur == graph.no_parent) return null;
+            cur = self.b.symbols.items[cur].parent;
+        }
+        return null; // unreachable: parent chains are bounded
+    }
+
+    /// Bare-name walk with the shared kind filter; drop when shadowed.
+    fn bareLookup(self: *ZigResolver, caller_file: u32, scope: u32, owner: u32, name: []const u8, want_fn_only: bool) ?u32 {
+        if (self.isLocal(owner, name)) return null;
+        var cur = scope;
+        var hops: u32 = 0;
+        while (hops <= zig.max_container_frames) : (hops += 1) {
+            const c = self.candidates(caller_file, cur, name);
+            const hit = if (want_fn_only) c.fn_def else c.callable;
+            if (hit != zig_none) return hit;
+            if (cur == graph.no_parent) return null;
+            cur = self.b.symbols.items[cur].parent;
+        }
+        return null; // unreachable: parent chains are bounded
+    }
+
+    /// Chain callee: seg0 is the caller's own import alias (scoped!), mid
+    /// segments are containers, the final segment names any member.
+    fn resolveCall(self: *ZigResolver, zc: ZigCallSym) ?u32 {
+        std.debug.assert(zc.nseg >= 1 and zc.nseg <= zig.max_chain_segs);
+        if (zc.nseg == 1) {
+            return self.bareLookup(self.b.symbols.items[zc.caller].file, zc.scope, zc.owner, self.b.slice(zc.segs[0]), false);
+        }
+        const caller_file = self.b.symbols.items[zc.caller].file;
+        std.debug.assert(zc.segs[0].len > 0); // interned alias is never empty
+        const target_file = self.aliasFileFor(caller_file, zc.scope, self.b.slice(zc.segs[0])) orelse return null;
+        var parent: u32 = graph.no_parent;
+        var i: usize = 1;
+        while (i + 1 < zc.nseg) : (i += 1) {
+            const c = self.candidates(target_file, parent, self.b.slice(zc.segs[i]));
+            parent = c.container_type; // none propagates the miss
+            if (parent == zig_none) return null;
+        }
+        const final = self.candidates(target_file, parent, self.b.slice(zc.segs[zc.nseg - 1]));
+        return if (final.any == zig_none) null else final.any;
+    }
+
+    /// Function-as-value reference: same shadow/chain rules as a bare
+    /// call, but only fn_def targets qualify (documented call-or-reference).
+    fn resolveRef(self: *ZigResolver, zr: ZigRefSym) ?u32 {
+        return self.bareLookup(self.b.symbols.items[zr.caller].file, zr.scope, zr.owner, self.b.slice(zr.name), true);
+    }
+};
 
 const Scan = struct {
     arena: *memory.FixedArena,
@@ -69,8 +360,14 @@ const Scan = struct {
     b: *builder.Builder,
     include_hidden: bool = false,
     stats: ScanStats = .{},
-    raw_imports: std.ArrayList(RawImport) = .empty,
+    raw_imports: *std.ArrayList(RawImport),
+    /// Exact full-path keys only (plus their stem): no basename keys, so
+    /// Zig import targets can never bind to an unrelated same-name file.
+    zig_paths: std.StringHashMap(u32),
     file_bufs: std.ArrayList(FileBuf) = .empty,
+    /// Lazily allocated once; reused (FBA reset by re-init) for every file.
+    zig_scratch: ?[]u8 = null,
+    zig: ZigEmitter,
     name_map: std.StringHashMap(u32),
     path_map: std.StringHashMap(u32),
 };
@@ -84,18 +381,23 @@ pub fn scan(
     stats: *ScanStats,
 ) !void {
     const alloc = arena.allocator();
+    var raw_imports: std.ArrayList(RawImport) = .empty;
     var s: Scan = .{
         .arena = arena,
         .alloc = alloc,
         .io = io,
         .b = b,
         .include_hidden = include_hidden,
+        .raw_imports = &raw_imports,
+        .zig = .{ .alloc = alloc, .b = b, .raw_imports = &raw_imports },
         .name_map = std.StringHashMap(u32).init(alloc),
         .path_map = std.StringHashMap(u32).init(alloc),
+        .zig_paths = std.StringHashMap(u32).init(alloc),
     };
 
     try walkAndExtract(&s, root);
     try resolveImports(&s);
+    try resolveZigCalls(&s);
     try linkCalls(&s);
 
     stats.* = s.stats;
@@ -117,6 +419,10 @@ fn walkAndExtract(s: *Scan, root: []const u8) !void {
     var walker = try std.Io.Dir.walkSelectively(dir, s.alloc);
     defer walker.deinit();
 
+    // Deterministic ids: accept every file the scope rules keep, sort the
+    // paths by byte order, and only then assign ids by indexing. File ids
+    // (and therefore finding order) become a pure function of the tree.
+    var found_paths: std.ArrayList([]const u8) = .empty;
     while (try walker.next(s.io)) |entry| {
         if (entry.kind == .directory) {
             std.debug.assert(entry.path.len > 0);
@@ -129,8 +435,13 @@ fn walkAndExtract(s: *Scan, root: []const u8) !void {
             continue;
         }
         if (entry.kind != .file) continue;
-        try indexFile(s, dir, entry.path);
+        if (shouldSkip(entry.path)) continue;
+        if (found_paths.items.len >= builder.max_files) return error.LimitExceeded;
+        const dup = try s.alloc.dupe(u8, entry.path);
+        try found_paths.append(s.alloc, dup);
     }
+    sort.heapSort([]const u8, found_paths.items, sort.lessString);
+    for (found_paths.items) |path| try indexFile(s, dir, path);
 }
 
 /// One file: skip by rule, classify by extension, read bounded, extract.
@@ -153,6 +464,19 @@ fn indexFile(s: *Scan, dir: std.Io.Dir, path: []const u8) !void {
     };
     const lines = countLines(content);
     const file_idx = try s.b.addFile(path, @backingInt(spec.id), lines, @intCast(content.len));
+
+    // Zig files get the AST extractor: real declarations, import-scoped
+    // resolution, no field noise. On any refusal (syntax errors, nesting
+    // guard, oversized, scratch exhaustion) fall through to the structural
+    // extractor below.
+    if (spec.id == .zig and try indexZigAst(s, file_idx, content)) {
+        s.stats.files_indexed += 1;
+        s.stats.bytes_scanned += content.len;
+        s.stats.lines_scanned += lines;
+        s.stats.lang_mask |= @as(u64, 1) << @intCast(@backingInt(spec.id));
+        return;
+    }
+    if (spec.id == .zig) s.stats.files_structural_fallback += 1;
 
     const cleaned = try cleanSource(s.alloc, spec, content);
     const sym_start: u32 = @intCast(s.b.symbols.items.len);
@@ -462,6 +786,9 @@ fn extractSymbols(s: *Scan, spec: *const lang.LangSpec, path: []const u8, file_i
 
         var flags: u8 = 0;
         if (containsWord(line, "pub") or containsWord(line, "export") or containsWord(line, "public")) flags |= graph.SymbolFlags.exported;
+        // `export default` marks a module entrypoint: consumed by the module
+        // system, never by an in-graph caller.
+        if (containsWord(line, "export") and containsWord(line, "default")) flags |= graph.SymbolFlags.entrypoint;
         if (isTestLike(name, path)) flags |= graph.SymbolFlags.is_test;
 
         const line_end = if (line_no < lines) lines else line_no;
@@ -566,22 +893,19 @@ fn bareTarget(rest: []const u8) ?[]const u8 {
 }
 
 fn resolveImports(s: *Scan) !void {
-    // Build lookup keys: full path, no-ext, basename, basename-no-ext.
-    for (s.b.files.items, 0..) |f, idx| {
-        const p = s.b.slice(f.path);
-        try s.path_map.put(p, @intCast(idx));
-        const noext = stripExtension(p);
-        try s.path_map.put(noext, @intCast(idx));
-        const base = std.fs.path.basename(p);
-        try s.path_map.put(base, @intCast(idx));
-        try s.path_map.put(stripExtension(base), @intCast(idx));
-    }
+    try fillPathMap(s.b, &s.path_map);
+    try fillZigPaths(s.b, &s.zig_paths);
+    std.debug.assert(s.path_map.count() >= s.b.files.items.len); // every file keyed
+    std.debug.assert(s.zig_paths.count() >= s.b.files.items.len);
 
     var resolved: std.AutoHashMap(u64, void) = std.AutoHashMap(u64, void).init(s.alloc);
     for (s.raw_imports.items) |ri| {
         const from_path = s.b.slice(s.b.files.items[ri.from_file].path);
         const target = s.b.slice(ri.target);
-        const to = resolveOne(s, from_path, target) orelse continue;
+        const to = if (ri.via_zig)
+            resolveZigTarget(&s.zig_paths, from_path, target) orelse continue
+        else
+            resolveOne(&s.path_map, from_path, target) orelse continue;
         if (to == ri.from_file) continue;
         const key = (@as(u64, ri.from_file) << 32) | to;
         if (resolved.contains(key)) continue;
@@ -598,26 +922,75 @@ fn stripExtension(p: []const u8) []const u8 {
     return p;
 }
 
-fn resolveOne(s: *Scan, from_path: []const u8, target: []const u8) ?u32 {
+/// Resolve an import target against a filled path map. Pure over the map:
+/// shared by resolveImports and the Zig alias resolver (tests included).
+fn resolveOne(path_map: *const std.StringHashMap(u32), from_path: []const u8, target: []const u8) ?u32 {
     if (target.len == 0) return null;
+    std.debug.assert(path_map.count() > 0); // resolveImports filled it first
     // absolute-ish or relative with "." prefix: join against the source dir
     if (target[0] == '.' or target[0] == '/') {
         const dir = std.fs.path.dirname(from_path) orelse "";
         var buf: [512]u8 = undefined;
         const joined = joinNormalized(&buf, dir, target) orelse return null;
-        if (s.path_map.get(joined)) |idx| return idx;
+        if (path_map.get(joined)) |idx| return idx;
         const noext = stripExtension(joined);
-        if (s.path_map.get(noext)) |idx| return idx;
+        if (path_map.get(noext)) |idx| return idx;
     } else {
         // zig/python/go style module path relative to project root
-        if (s.path_map.get(target)) |idx| return idx;
+        if (path_map.get(target)) |idx| return idx;
         const base = std.fs.path.basename(target);
-        if (s.path_map.get(base)) |idx| return idx;
+        if (path_map.get(base)) |idx| return idx;
         const noext = stripExtension(target);
-        if (s.path_map.get(noext)) |idx| return idx;
+        if (path_map.get(noext)) |idx| return idx;
         const basenoext = stripExtension(base);
-        if (s.path_map.get(basenoext)) |idx| return idx;
+        if (path_map.get(basenoext)) |idx| return idx;
     }
+    return null;
+}
+
+/// Fill the lookup keys: full path, no-ext, basename, basename-no-ext.
+fn fillPathMap(b: *builder.Builder, map: *std.StringHashMap(u32)) !void {
+    std.debug.assert(map.count() == 0); // built exactly once per scan
+    for (b.files.items, 0..) |f, idx| {
+        const p = b.slice(f.path);
+        try map.put(p, @intCast(idx));
+        const noext = stripExtension(p);
+        try map.put(noext, @intCast(idx));
+        const base = std.fs.path.basename(p);
+        try map.put(base, @intCast(idx));
+        try map.put(stripExtension(base), @intCast(idx));
+    }
+}
+
+/// Exact keys only: full path and its stem. Zig import resolution uses
+/// this map — a basename like "util.zig" never matches "zzz/util.zig".
+fn fillZigPaths(b: *builder.Builder, map: *std.StringHashMap(u32)) !void {
+    std.debug.assert(map.count() == 0); // built exactly once per scan
+    for (b.files.items, 0..) |f, idx| {
+        const p = b.slice(f.path);
+        try map.put(p, @intCast(idx));
+        try map.put(stripExtension(p), @intCast(idx));
+    }
+}
+
+/// Zig import resolution: relative to the importing file's directory
+/// first, then the exact root-relative path. No basename or stem
+/// fallback — `@import("util.zig")` from src/main.zig must bind
+/// src/util.zig even when zzz/util.zig exists, and an unresolvable
+/// `@import("std/foo.zig")` yields nothing.
+fn resolveZigTarget(zig_paths: *const std.StringHashMap(u32), from_path: []const u8, target: []const u8) ?u32 {
+    if (target.len == 0) return null;
+    std.debug.assert(zig.isPathTarget(target)); // callers pre-filter externals
+    const dir = std.fs.path.dirname(from_path) orelse "";
+    var buf: [512]u8 = undefined;
+    const joined = joinNormalized(&buf, dir, target) orelse return null;
+    std.debug.assert(joined.len <= buf.len); // the join stayed in the buffer
+    if (zig_paths.get(joined)) |idx| return idx;
+    const jnoext = stripExtension(joined);
+    if (zig_paths.get(jnoext)) |idx| return idx;
+    if (zig_paths.get(target)) |idx| return idx;
+    const tnoext = stripExtension(target);
+    if (zig_paths.get(tnoext)) |idx| return idx;
     return null;
 }
 
@@ -712,7 +1085,266 @@ fn linkCalls(s: *Scan) !void {
     }
 }
 
+// ------------------------------------------------------- zig AST path
+
+/// The per-file scratch slab, allocated once from the arena on first use
+/// and reused for every subsequent file (FBA re-initialized over it).
+fn zigScratch(s: *Scan) ![]u8 {
+    if (s.zig_scratch) |slab| return slab;
+    const slab = try s.alloc.alloc(u8, zig.scratch_bytes);
+    std.debug.assert(slab.len == zig.scratch_bytes);
+    s.zig_scratch = slab;
+    return slab;
+}
+
+/// AST extraction for one .zig file via the shared emitter. False when the
+/// structural extractor must handle the file.
+fn indexZigAst(s: *Scan, file_idx: u32, content: []const u8) !bool {
+    std.debug.assert(s.zig_scratch != null or content.len > 0); // emitter owns emission
+    return s.zig.emitFile(file_idx, content, try zigScratch(s));
+}
+
+/// Bucketed strict resolution of Zig calls and function references (see
+/// ZigResolver). No global name fallback: `std.*`, value receivers and
+/// homonyms in other files all drop.
+fn resolveZigCalls(s: *Scan) !void {
+    var r = ZigResolver.init(s.alloc, s.b, &s.zig_paths);
+    try r.indexSymbols(s.alloc);
+    try r.indexLocals(s.zig.locals.items, s.alloc);
+    try r.indexAliases(s.zig.bindings.items);
+    std.debug.assert(r.tables.items.len <= s.b.symbols.items.len); // <= one table per scope
+    var edges: usize = 0;
+    for (s.zig.calls.items) |zc| {
+        if (r.resolveCall(zc)) |callee| {
+            try s.b.addEdge(zc.caller, callee);
+            edges += 1;
+        }
+    }
+    // Function-as-value references emit the same call edge (documented
+    // call-or-reference); only fn_def targets qualify.
+    for (s.zig.refs.items) |zr| {
+        if (r.resolveRef(zr)) |callee| {
+            try s.b.addEdge(zr.caller, callee);
+            edges += 1;
+        }
+    }
+    std.debug.assert(edges <= s.zig.calls.items.len + s.zig.refs.items.len);
+}
+
 // ----------------------------------------------------------------- tests
+
+/// BSS, not the test thread stack (see zig.zig): a 16 MiB stack array
+/// corrupts surrounding frames. Tests run sequentially.
+var test_zig_slab: [zig.scratch_bytes]u8 = undefined;
+
+const scoped_a =
+    \\pub const A = struct {
+    \\    const b = @import("b.zig");
+    \\    pub fn go() void {
+    \\        b.fromB();
+    \\    }
+    \\};
+    \\pub const C = struct {
+    \\    const b = @import("c2.zig");
+    \\    pub fn go2() void {
+    \\        b.fromB();
+    \\    }
+    \\};
+;
+
+const ref_src =
+    \\pub const Point = struct { x: i32 };
+    \\pub fn usedFn() void {}
+    \\pub fn onlyRef() void {}
+    \\pub fn refOnly() void {
+    \\    const r = onlyRef;
+    \\    _ = r;
+    \\}
+    \\pub fn passer() void {
+    \\    const h = usedFn;
+    \\    _ = h;
+    \\    usedFn();
+    \\}
+    \\pub fn shadowedCaller() void {
+    \\    usedFn();
+    \\}
+    \\pub fn fieldUser(v: Point) void {
+    \\    _ = v.x;
+    \\}
+;
+
+fn symbolIdxByName(b: *builder.Builder, name: []const u8) ?u32 {
+    for (b.symbols.items, 0..) |s, i| {
+        if (std.mem.eql(u8, b.slice(s.name), name)) return @intCast(i);
+    }
+    return null;
+}
+
+fn edgeCount(b: *builder.Builder, caller: u32) usize {
+    var n: usize = 0;
+    for (b.edges.items) |e| {
+        if (e.caller == caller) n += 1;
+    }
+    return n;
+}
+
+fn edgeTo(b: *builder.Builder, caller: u32, callee: u32) bool {
+    for (b.edges.items) |e| {
+        if (e.caller == caller and e.callee == callee) return true;
+    }
+    return false;
+}
+
+test "zig resolver scopes aliases per container, drops external modules, keeps fn refs" {
+    var arena = memory.FixedArena.init(64 * 1024 * 1024) catch return error.SkipZigTest;
+    defer arena.deinit();
+    var b = try builder.Builder.init(&arena);
+    var emitter = ZigEmitter{ .alloc = arena.allocator(), .b = &b, .raw_imports = null };
+
+    const a_idx: u32 = try b.addFile("a.zig", 1, 12, 120);
+    try std.testing.expect(try emitter.emitFile(a_idx, scoped_a, &test_zig_slab));
+    const val_idx: u32 = try b.addFile("val.zig", 1, 16, 160);
+    try std.testing.expect(try emitter.emitFile(val_idx, ref_src, &test_zig_slab));
+    _ = try b.addFile("b.zig", 1, 1, 25);
+    const b_idx: u32 = @intCast(b.files.items.len - 1);
+    _ = try b.addFile("c2.zig", 1, 1, 25);
+    const c2_idx: u32 = @intCast(b.files.items.len - 1);
+    _ = try b.addFile("std.zig", 1, 1, 24);
+    const std_idx: u32 = @intCast(b.files.items.len - 1);
+    const stdmain =
+        \\const std = @import("std");
+        \\pub fn main2() void {
+        \\    std.alloc();
+        \\}
+    ;
+    _ = try b.addFile("main.zig", 1, 4, 60);
+    const main_idx: u32 = @intCast(b.files.items.len - 1);
+    try std.testing.expect(try emitter.emitFile(main_idx, stdmain, &test_zig_slab));
+
+    // b/c2/std get their symbols directly (hand-built: no AST round trip)
+    const fromB_b = try b.addSymbol(.{ .name = try b.intern("fromB"), .file = @intCast(b_idx), .line = 1, .kind = @backingInt(graph.Kind.fn_def), .flags = graph.SymbolFlags.exported });
+    const fromB_c2 = try b.addSymbol(.{ .name = try b.intern("fromB"), .file = @intCast(c2_idx), .line = 1, .kind = @backingInt(graph.Kind.fn_def), .flags = graph.SymbolFlags.exported });
+    _ = try b.addSymbol(.{ .name = try b.intern("alloc"), .file = @intCast(std_idx), .line = 1, .kind = @backingInt(graph.Kind.fn_def), .flags = graph.SymbolFlags.exported });
+
+    // fix 5: the `std` import is an external module — no binding at all
+    var bindings_for_main: usize = 0;
+    for (emitter.bindings.items) |zb| {
+        if (b.symbols.items[zb.alias_sym].file == main_idx) bindings_for_main += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), bindings_for_main);
+    // fix 6: both container-scoped `b` aliases exist as their own symbols
+    try std.testing.expectEqual(@as(usize, 2), emitter.bindings.items.len);
+
+    var path_map = std.StringHashMap(u32).init(arena.allocator());
+    try fillPathMap(&b, &path_map);
+    var r = ZigResolver.init(arena.allocator(), &b, &path_map);
+    try r.indexSymbols(arena.allocator());
+    try r.indexLocals(emitter.locals.items, arena.allocator());
+    try r.indexAliases(emitter.bindings.items);
+
+    for (emitter.calls.items) |zc| {
+        if (r.resolveCall(zc)) |callee| try b.addEdge(zc.caller, callee);
+    }
+    for (emitter.refs.items) |zr| {
+        if (r.resolveRef(zr)) |callee| try b.addEdge(zr.caller, callee);
+    }
+
+    // go -> b.zig:fromB, go2 -> c2.zig:fromB (NOT both to b.zig)
+    const go = symbolIdxByName(&b, "go").?;
+    const go2 = symbolIdxByName(&b, "go2").?;
+    try std.testing.expect(edgeTo(&b, go, fromB_b));
+    try std.testing.expect(!edgeTo(&b, go, fromB_c2));
+    try std.testing.expect(edgeTo(&b, go2, fromB_c2));
+    try std.testing.expect(!edgeTo(&b, go2, fromB_b));
+    // fix 5: std.alloc() never resolves, even with a repo file named std.zig
+    const main2 = symbolIdxByName(&b, "main2").?;
+    const alloc_sym = symbolIdxByName(&b, "alloc").?;
+    try std.testing.expectEqual(@as(usize, 0), edgeCount(&b, main2));
+    try std.testing.expect(!edgeTo(&b, main2, alloc_sym));
+
+    // fix 15a: fn-as-value ref edges once; calls and refs dedupe together
+    const passer = symbolIdxByName(&b, "passer").?;
+    const used_fn = symbolIdxByName(&b, "usedFn").?;
+    try std.testing.expect(edgeTo(&b, passer, used_fn));
+    try std.testing.expectEqual(@as(usize, 1), edgeCount(&b, passer)); // call+ref dedupe
+    // reference-only: the fn is never called, the value use keeps it alive
+    const ref_only = symbolIdxByName(&b, "refOnly").?;
+    const only_ref = symbolIdxByName(&b, "onlyRef").?;
+    try std.testing.expect(edgeTo(&b, ref_only, only_ref));
+    // field access is never even a ref candidate
+    const field_user = symbolIdxByName(&b, "fieldUser").?;
+    try std.testing.expectEqual(@as(usize, 0), edgeCount(&b, field_user));
+}
+
+test "zig imports without a local sibling stay unresolvable" {
+    var arena = memory.FixedArena.init(64 * 1024 * 1024) catch return error.SkipZigTest;
+    defer arena.deinit();
+    var b = try builder.Builder.init(&arena);
+    var emitter = ZigEmitter{ .alloc = arena.allocator(), .b = &b, .raw_imports = null };
+    const main_src =
+        \\const u = @import("util.zig");
+        \\pub fn go() void {
+        \\    u.h();
+        \\}
+    ;
+    const util_src = "pub fn h() void {}\n";
+    _ = try b.addFile("main.zig", 1, 5, 60);
+    const main_idx: u32 = @intCast(b.files.items.len - 1);
+    try std.testing.expect(try emitter.emitFile(main_idx, main_src, &test_zig_slab));
+    _ = try b.addFile("zzz/util.zig", 1, 1, 20);
+    const zzz_idx: u32 = @intCast(b.files.items.len - 1);
+    try std.testing.expect(try emitter.emitFile(zzz_idx, util_src, &test_zig_slab));
+
+    var zig_paths = std.StringHashMap(u32).init(arena.allocator());
+    try fillZigPaths(&b, &zig_paths);
+    var r = ZigResolver.init(arena.allocator(), &b, &zig_paths);
+    try r.indexSymbols(arena.allocator());
+    try r.indexLocals(emitter.locals.items, arena.allocator());
+    try r.indexAliases(emitter.bindings.items);
+    for (emitter.calls.items) |zc| {
+        if (r.resolveCall(zc)) |callee| try b.addEdge(zc.caller, callee);
+    }
+    // main.zig has no sibling util.zig: the zzz namesake must not bind
+    const go = symbolIdxByName(&b, "go") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), edgeCount(&b, go));
+}
+
+test "zig bare-name resolution defers to locals over container symbols" {
+    // A local cannot legally shadow a container declaration (compile
+    // error), so the precedence is only reachable on trees that parse but
+    // do not compile — exactly where the check must protect the graph.
+    // The shadow is therefore fed synthetically, not written as Zig.
+    var arena = memory.FixedArena.init(64 * 1024 * 1024) catch return error.SkipZigTest;
+    defer arena.deinit();
+    var b = try builder.Builder.init(&arena);
+    var emitter = ZigEmitter{ .alloc = arena.allocator(), .b = &b, .raw_imports = null };
+    const src =
+        \\pub fn usedFn() void {}
+        \\pub fn shadowedCaller() void {
+        \\    usedFn();
+        \\}
+    ;
+    _ = try b.addFile("val.zig", 1, 5, 60);
+    const val_idx: u32 = @intCast(b.files.items.len - 1);
+    try std.testing.expect(try emitter.emitFile(val_idx, src, &test_zig_slab));
+    const used_fn = symbolIdxByName(&b, "usedFn").?;
+    const shadowed = symbolIdxByName(&b, "shadowedCaller").?;
+
+    var zig_paths = std.StringHashMap(u32).init(arena.allocator());
+    try fillZigPaths(&b, &zig_paths);
+    var r = ZigResolver.init(arena.allocator(), &b, &zig_paths);
+    try r.indexSymbols(arena.allocator());
+    // the synthetic shadow: without it the same call resolves cleanly
+    try emitter.locals.append(arena.allocator(), .{ .owner = shadowed, .name = try b.intern("usedFn") });
+    try r.indexLocals(emitter.locals.items, arena.allocator());
+
+    const zc = emitter.calls.items[0];
+    try std.testing.expectEqual(shadowed, zc.caller);
+    try std.testing.expect(r.resolveCall(zc) == null); // shadow wins
+    try std.testing.expect(r.resolveRef(.{ .caller = shadowed, .scope = graph.no_parent, .owner = shadowed, .name = try b.intern("usedFn") }) == null);
+    // without the local the same bare name resolves
+    try std.testing.expectEqual(used_fn, r.bareLookup(val_idx, graph.no_parent, shadowed + 100, "usedFn", false));
+}
 
 test "cleanSource blanks comments and strings but keeps newlines" {
     const alloc = std.testing.allocator;
@@ -783,4 +1415,59 @@ test "shouldSkip file rules match the unconditional directory rules" {
         try std.testing.expect(pruneDirByName(name, true));
     }
     try std.testing.expect(!shouldSkip("a/.agents/b.zig"));
+}
+
+test "zig imports resolve file-relative, never by basename" {
+    var arena = memory.FixedArena.init(64 * 1024 * 1024) catch return error.SkipZigTest;
+    defer arena.deinit();
+    var b = try builder.Builder.init(&arena);
+    var emitter = ZigEmitter{ .alloc = arena.allocator(), .b = &b, .raw_imports = null };
+    const main_src =
+        \\const u = @import("util.zig");
+        \\const sf = @import("std/foo.zig");
+        \\
+        \\pub fn go() void {
+        \\    u.h();
+        \\}
+        \\
+        \\pub fn goSf() void {
+        \\    sf.h();
+        \\}
+    ;
+    const util_src = "pub fn h() void {}\n";
+    _ = try b.addFile("src/main.zig", 1, 10, 100);
+    const main_idx: u32 = @intCast(b.files.items.len - 1);
+    try std.testing.expect(try emitter.emitFile(main_idx, main_src, &test_zig_slab));
+    _ = try b.addFile("src/util.zig", 1, 1, 20);
+    const util_idx: u32 = @intCast(b.files.items.len - 1);
+    try std.testing.expect(try emitter.emitFile(util_idx, util_src, &test_zig_slab));
+    _ = try b.addFile("zzz/util.zig", 1, 1, 20);
+    const zzz_idx: u32 = @intCast(b.files.items.len - 1);
+    try std.testing.expect(try emitter.emitFile(zzz_idx, util_src, &test_zig_slab));
+    const h_util = symbolIdxByName(&b, "h").?; // first h belongs to src/util.zig
+    try std.testing.expectEqual(util_idx, b.symbols.items[h_util].file);
+    var h_zzz_id: ?u32 = null;
+    for (b.symbols.items, 0..) |s, i| {
+        if (std.mem.eql(u8, b.slice(s.name), "h") and s.file == zzz_idx) h_zzz_id = @intCast(i);
+    }
+    std.debug.assert(h_zzz_id != null); // the zzz sibling really exists
+
+    var zig_paths = std.StringHashMap(u32).init(arena.allocator());
+    try fillZigPaths(&b, &zig_paths);
+    var r = ZigResolver.init(arena.allocator(), &b, &zig_paths);
+    try r.indexSymbols(arena.allocator());
+    try r.indexLocals(emitter.locals.items, arena.allocator());
+    try r.indexAliases(emitter.bindings.items);
+    for (emitter.calls.items) |zc| {
+        if (r.resolveCall(zc)) |callee| try b.addEdge(zc.caller, callee);
+    }
+
+    // go -> src/util.zig:h, never the zzz sibling
+    for (b.symbols.items, 0..) |s, i| std.debug.print("sym {d}: {s}\n", .{ i, b.slice(s.name) });
+    const go = symbolIdxByName(&b, "go") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(edgeTo(&b, go, h_util));
+    try std.testing.expect(h_zzz_id != null and !edgeTo(&b, go, h_zzz_id.?));
+    // unresolvable root-relative "std/foo.zig": no edge from goSf at all
+    const go_sf = symbolIdxByName(&b, "goSf").?;
+    try std.testing.expectEqual(@as(usize, 0), edgeCount(&b, go_sf));
 }

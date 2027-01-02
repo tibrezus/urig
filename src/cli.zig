@@ -12,6 +12,10 @@ const query = @import("query.zig");
 const findings = @import("findings.zig");
 const server = @import("server.zig");
 const mcp = @import("mcp.zig");
+const json = @import("json.zig");
+/// Argument plumbing lives in args.zig so json.zig can share it without a
+/// circular import; handlers call it directly (`argsz.` prefix).
+const argsz = @import("args.zig");
 
 pub const version = "0.1.0";
 pub const default_graph_rel = ".urig/graph.urig";
@@ -50,9 +54,12 @@ pub fn helpText() []const u8 {
     \\  impact <name> [--limit N] [path]   What changing <name> affects
     \\  trace <a> <b> [path]       Shortest call path a -> b
     \\  cycles [path]              Import cycles
-    \\  dead [--limit N] [path]    Exported symbols with zero callers
+    \\  dead [--limit N] [path]    Exported functions with zero callers
     \\  findings [--limit N] [path] Design problems (cycles, dead, hubs, ...)
     \\  brief --diff <file> [path] Review orientation for a unified diff
+    \\
+    \\  Every query verb above accepts --json for deterministic JSON output
+    \\  (same shape as tests/golden/*.json).
     \\
     \\SURFACES
     \\  serve [--host H] [--port N] [path]  HTTP API + WebUI (default 127.0.0.1:8787)
@@ -63,23 +70,6 @@ pub fn helpText() []const u8 {
     ;
 }
 
-pub const Args = struct {
-    items: []const []const u8,
-    pos: usize = 0,
-
-    fn next(self: *Args) ?[]const u8 {
-        if (self.pos >= self.items.len) return null;
-        const v = self.items[self.pos];
-        self.pos += 1;
-        return v;
-    }
-
-    fn peek(self: *Args) ?[]const u8 {
-        if (self.pos >= self.items.len) return null;
-        return self.items[self.pos];
-    }
-};
-
 pub fn run(app: *App, argv: []const []const u8) !u8 {
     // argv[0] is the program name
     if (argv.len <= 1) {
@@ -87,8 +77,14 @@ pub fn run(app: *App, argv: []const []const u8) !u8 {
         return 0;
     }
     const cmd = argv[1];
-    var args: Args = .{ .items = if (argv.len > 2) argv[2..] else &.{} };
+    var args: argsz.Args = .{ .items = if (argv.len > 2) argv[2..] else &.{} };
 
+    // `--json` exists only on the ten query verbs; every other command
+    // refuses loudly instead of silently ignoring the flag.
+    if (argsz.hasFlag(&args, "--json") and !isJsonVerb(cmd)) {
+        try app.out.print("error: --json is not supported for `{s}`\n", .{cmd});
+        return 2;
+    }
     if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
         try app.out.writeAll(helpText());
         return 0;
@@ -102,7 +98,7 @@ pub fn run(app: *App, argv: []const []const u8) !u8 {
     if (std.mem.eql(u8, cmd, "mcp")) return cmdMcp(app, &args);
 
     // Query commands: need a graph.
-    const g = loadGraph(app, lastPathArg(&args, cmd)) catch |err| {
+    const g = loadGraph(app, argsz.lastPathArg(&args, cmd)) catch |err| {
         try app.out.print("error: cannot load graph ({t}). Run `urig index <path>` first or pass the graph path.\n", .{err});
         return 2;
     };
@@ -111,6 +107,7 @@ pub fn run(app: *App, argv: []const []const u8) !u8 {
         return 2;
     };
 
+    if (argsz.hasFlag(&args, "--json")) return jsonCommand(app, &rt, cmd, &args);
     if (std.mem.eql(u8, cmd, "status")) return cmdStatus(app, &rt);
     if (std.mem.eql(u8, cmd, "overview")) return cmdOverview(app, &rt);
     if (std.mem.eql(u8, cmd, "files")) return cmdFiles(app, &rt, &args);
@@ -134,7 +131,7 @@ pub fn run(app: *App, argv: []const []const u8) !u8 {
 pub fn runHandler(app: *App, argv: []const []const u8) !u8 {
     const rt = app.preloaded orelse return error.NoPreloadedGraph;
     const cmd = argv[1];
-    var args: Args = .{ .items = if (argv.len > 2) argv[2..] else &.{} };
+    var args: argsz.Args = .{ .items = if (argv.len > 2) argv[2..] else &.{} };
     if (std.mem.eql(u8, cmd, "status")) return cmdStatus(app, rt);
     if (std.mem.eql(u8, cmd, "overview")) return cmdOverview(app, rt);
     if (std.mem.eql(u8, cmd, "files")) return cmdFiles(app, rt, &args);
@@ -151,79 +148,33 @@ pub fn runHandler(app: *App, argv: []const []const u8) !u8 {
     return error.UnknownCommand;
 }
 
-/// Flags that consume the following argument as their value. Argument
-/// walkers skip the value so it is never taken for a path or a positional.
-const value_flags = [_][]const u8{ "--limit", "--diff", "--port", "--host", "-o", "--output" };
-
-/// True when `arg` is a flag that consumes the next argument as its value.
-fn consumesValue(arg: []const u8) bool {
-    std.debug.assert(arg.len > 0);
-    for (value_flags) |f| {
-        if (std.mem.eql(u8, f, arg)) return true;
+/// The verbs that accept `--json`.
+fn isJsonVerb(cmd: []const u8) bool {
+    const verbs = [_][]const u8{ "query", "search", "node", "callers", "callees", "impact", "trace", "cycles", "dead", "findings", "brief" };
+    std.debug.assert(verbs.len == 11); // ten verbs plus the query alias
+    for (verbs) |v| {
+        if (std.mem.eql(u8, v, cmd)) return true;
     }
     return false;
 }
 
-fn lastPathArg(args: *Args, cmd: []const u8) ?[]const u8 {
-    // Path is the final positional argument for all query commands. Commands
-    // with their own leading positionals pass them before the path; the path
-    // is always last. Flags and their values are skipped.
-    _ = cmd;
-    const items = args.items;
-    var last: ?[]const u8 = null;
-    var i: usize = 0;
-    while (i < items.len) : (i += 1) {
-        const a = items[i];
-        if (consumesValue(a)) {
-            i += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, a, "--")) continue; // valueless flag
-        last = a;
-    }
-    return last;
-}
-
-/// Positional extractor ignoring flags and their values.
-fn positionals(args: *Args, out: *[8][]const u8) usize {
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < args.items.len and n < out.len) : (i += 1) {
-        const a = args.items[i];
-        if (consumesValue(a)) {
-            i += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, a, "--")) continue; // valueless flag
-        out[n] = a;
-        n += 1;
-    }
-    return n;
-}
-
-fn flagValue(args: *Args, name: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i < args.items.len) : (i += 1) {
-        if (std.mem.eql(u8, args.items[i], name)) {
-            if (i + 1 < args.items.len) return args.items[i + 1];
-            return null;
-        }
-    }
-    return null;
-}
-
-/// Presence check for valueless boolean flags (e.g. `--include-hidden`).
-fn hasFlag(args: *Args, name: []const u8) bool {
-    std.debug.assert(name.len > 0);
-    for (args.items) |a| {
-        if (std.mem.eql(u8, a, name)) return true;
-    }
-    return false;
-}
-
-fn parseLimit(args: *Args, default: usize) usize {
-    const v = flagValue(args, "--limit") orelse return default;
-    return std.fmt.parseInt(usize, v, 10) catch default;
+/// `urig <verb> --json …`: deterministic JSON on stdout for the ten query
+/// verbs; anything else refuses with exit 2. Valueless flag by design.
+fn jsonCommand(app: *App, rt: *const query.Runtime, cmd: []const u8, args: *argsz.Args) !u8 {
+    std.debug.assert(cmd.len > 0);
+    std.debug.assert(isJsonVerb(cmd)); // run() gated before dispatch
+    if (std.mem.eql(u8, cmd, "query") or std.mem.eql(u8, cmd, "search")) return json.emitQuery(app.out, rt, args);
+    if (std.mem.eql(u8, cmd, "node")) return json.emitNode(app.out, rt, args);
+    if (std.mem.eql(u8, cmd, "callers")) return json.emitRefs(app.out, rt, args, true);
+    if (std.mem.eql(u8, cmd, "callees")) return json.emitRefs(app.out, rt, args, false);
+    if (std.mem.eql(u8, cmd, "impact")) return json.emitImpact(app.out, rt, args);
+    if (std.mem.eql(u8, cmd, "trace")) return json.emitTrace(app.out, rt, args);
+    if (std.mem.eql(u8, cmd, "cycles")) return json.emitCycles(app.out, rt);
+    if (std.mem.eql(u8, cmd, "dead")) return json.emitDead(app.out, rt, args);
+    if (std.mem.eql(u8, cmd, "findings")) return json.emitFindings(app.out, rt, args);
+    if (std.mem.eql(u8, cmd, "brief")) return json.emitBrief(app.out, app.alloc, app.io, rt, args);
+    try app.out.print("error: --json is not supported for `{s}`\n", .{cmd});
+    return 2;
 }
 
 /// Resolve the graph path from an optional argument / env / default.
@@ -265,15 +216,15 @@ pub fn loadGraph(app: *App, arg: ?[]const u8) !graph.Graph {
 
 // ------------------------------------------------------------------ index
 
-fn cmdIndex(app: *App, args: *Args) !u8 {
+fn cmdIndex(app: *App, args: *argsz.Args) !u8 {
     var pos: [8][]const u8 = undefined;
-    const npos = positionals(args, &pos);
+    const npos = argsz.positionals(args, &pos);
     const root = if (npos >= 1) pos[0] else ".";
-    const explicit_out = flagValue(args, "-o") orelse flagValue(args, "--output");
+    const explicit_out = argsz.flagValue(args, "-o") orelse argsz.flagValue(args, "--output");
     // Valueless boolean flag: it consumes no value and must NOT join
     // `value_flags`, or the argument after it would be swallowed as its
-    // value by positionals()/lastPathArg().
-    const include_hidden = hasFlag(args, "--include-hidden");
+    // value by argsz.positionals()/argsz.lastPathArg().
+    const include_hidden = argsz.hasFlag(args, "--include-hidden");
 
     var b = builder.Builder.init(app.arena) catch {
         try app.out.writeAll("error: out of arena memory allocating the builder\n");
@@ -285,7 +236,7 @@ fn cmdIndex(app: *App, args: *Args) !u8 {
         return 1;
     };
     b.addMeta("generator", "urig " ++ version) catch {};
-    b.addMeta("schema", "urig1") catch {};
+    b.addMeta("schema", "urig2") catch {};
     if (b.addMeta("root", root)) |_| {} else |_| {}
 
     const out_path = explicit_out orelse try std.fmt.allocPrint(app.alloc, "{s}/.urig/graph.urig", .{root});
@@ -307,10 +258,16 @@ fn cmdIndex(app: *App, args: *Args) !u8 {
     };
     file.close(app.io);
 
-    try app.out.print("indexed {d} files ({d} unknown skipped, {d} unreadable, {d} directories excluded), {d} symbols, {d} calls, {d} imports\n", .{
+    // fallback suffix lives on the SAME stats line, printed only when
+    // non-zero, so the normal output is byte-identical to the pre-guard era
+    try app.out.print("indexed {d} files ({d} unknown skipped, {d} unreadable, {d} directories excluded), {d} symbols, {d} calls, {d} imports", .{
         stats.files_indexed, stats.files_unknown, stats.files_skipped, stats.dirs_excluded,
         gv.symbols.len,      gv.edges.len,        gv.imports.len,
     });
+    if (stats.files_structural_fallback > 0) {
+        try app.out.print(", {d} Zig files indexed structurally", .{stats.files_structural_fallback});
+    }
+    try app.out.writeAll("\n");
     try app.out.print("wrote {s}\n", .{out_path});
 
     // Findings preview: the immediate payoff of indexing.
@@ -437,8 +394,8 @@ fn langNameOf(id: u8) []const u8 {
 
 // ------------------------------------------------------------------ files
 
-pub fn cmdFiles(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
-    const limit = parseLimit(args, 100);
+pub fn cmdFiles(app: *App, rt: *const query.Runtime, args: *argsz.Args) !u8 {
+    const limit = argsz.parseLimit(args, 100);
     const g = &rt.g;
     try app.out.print("files ({d}):\n", .{g.files.len});
     for (g.files, 0..) |f, i| {
@@ -453,15 +410,15 @@ pub fn cmdFiles(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
 
 // ------------------------------------------------------------------ query
 
-pub fn cmdQuery(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
+pub fn cmdQuery(app: *App, rt: *const query.Runtime, args: *argsz.Args) !u8 {
     var pos: [8][]const u8 = undefined;
-    const npos = positionals(args, &pos);
+    const npos = argsz.positionals(args, &pos);
     if (npos == 0) {
         try app.out.writeAll("usage: urig query <pattern> [--limit N] [path]\n");
         return 2;
     }
     const pattern = pos[0];
-    const limit = parseLimit(args, 50);
+    const limit = argsz.parseLimit(args, 50);
     const res = rt.search(pattern, limit);
     for (res) |idx| try printSymbolLine(app, rt, idx);
     if (res.len == 0) {
@@ -481,9 +438,9 @@ fn printSymbolLine(app: *App, rt: *const query.Runtime, idx: u32) !void {
 
 // ------------------------------------------------------------------- node
 
-pub fn cmdNode(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
+pub fn cmdNode(app: *App, rt: *const query.Runtime, args: *argsz.Args) !u8 {
     var pos: [8][]const u8 = undefined;
-    const npos = positionals(args, &pos);
+    const npos = argsz.positionals(args, &pos);
     if (npos == 0) {
         try app.out.writeAll("usage: urig node <name> [path]\n");
         return 2;
@@ -494,10 +451,10 @@ pub fn cmdNode(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
     };
     const s = rt.g.symbols[idx];
     try app.out.print("{s}  {s}\n", .{ graph.Graph.kindName(s.kind), rt.g.str(s.name) });
-    try app.out.print("  at {s}:{d}  flags={s}{s}\n", .{
-        rt.g.str(rt.g.files[s.file].path),                                  s.line,
-        if (s.flags & graph.SymbolFlags.exported != 0) "exported " else "", if (s.flags & graph.SymbolFlags.is_test != 0) "test" else "",
-    });
+    try app.out.print("  at {s}:{d}  flags=", .{ rt.g.str(rt.g.files[s.file].path), s.line });
+    try writeFlagWords(app.out, s.flags);
+    try app.out.writeAll("\n");
+    if (s.parent != graph.no_parent) try printScope(app, rt, s.parent);
     if (rt.g.str(s.sig).len > 0) try app.out.print("  sig: {s}\n", .{rt.g.str(s.sig)});
     const callers = rt.callersOf(idx);
     try app.out.print("  callers ({d}):\n", .{callers.len});
@@ -505,7 +462,58 @@ pub fn cmdNode(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
     const callees = rt.calleesOf(idx);
     try app.out.print("  callees ({d}):\n", .{callees.len});
     for (callees[0..@min(callees.len, 20)]) |c| try printRef(app, rt, c);
+    if (s.flags & graph.SymbolFlags.container != 0) try printMembers(app, rt, idx);
     return 0;
+}
+
+/// The same flag set the JSON surface lists, space-separated text form.
+fn writeFlagWords(w: *std.Io.Writer, flags: u8) !void {
+    const known: u8 = graph.SymbolFlags.exported | graph.SymbolFlags.is_test |
+        graph.SymbolFlags.generated | graph.SymbolFlags.container |
+        graph.SymbolFlags.entrypoint;
+    std.debug.assert(flags & ~known == 0); // no unknown bits reach the text
+    const ordered = [_]struct { bit: u8, name: []const u8 }{
+        .{ .bit = graph.SymbolFlags.exported, .name = "exported" },
+        .{ .bit = graph.SymbolFlags.is_test, .name = "test" },
+        .{ .bit = graph.SymbolFlags.generated, .name = "generated" },
+        .{ .bit = graph.SymbolFlags.container, .name = "container" },
+        .{ .bit = graph.SymbolFlags.entrypoint, .name = "entrypoint" },
+    };
+    std.debug.assert(ordered.len == 5); // same five bits as json.writeFlags
+    var words: usize = 0;
+    for (ordered) |f| {
+        if (flags & f.bit == 0) continue;
+        if (words > 0) try w.writeByte(' ');
+        try w.writeAll(f.name);
+        words += 1;
+    }
+    if (words == 0) try w.writeAll("none");
+    std.debug.assert(words <= ordered.len); // never more words than bits
+}
+
+/// The symbol's enclosing container: name plus its location.
+fn printScope(app: *App, rt: *const query.Runtime, parent: u32) !void {
+    std.debug.assert(parent < rt.g.symbols.len);
+    const p = rt.g.symbols[parent];
+    try app.out.print("  scope: {s} ({s}:{d})\n", .{
+        rt.g.str(p.name), rt.g.str(rt.g.files[p.file].path), p.line,
+    });
+}
+
+/// Container members: children whose parent is `idx`, capped at 20 shown.
+fn printMembers(app: *App, rt: *const query.Runtime, idx: u32) !void {
+    var count: usize = 0;
+    for (rt.g.symbols, 0..) |s, i| {
+        if (s.parent == idx and i != idx) count += 1;
+    }
+    try app.out.print("  members ({d}):\n", .{count});
+    var shown: usize = 0;
+    for (rt.g.symbols, 0..) |s, i| {
+        if (s.parent != idx or i == idx) continue;
+        if (shown >= 20) break;
+        try printRef(app, rt, @intCast(i));
+        shown += 1;
+    }
 }
 
 fn printRef(app: *App, rt: *const query.Runtime, idx: u32) !void {
@@ -517,9 +525,9 @@ fn printRef(app: *App, rt: *const query.Runtime, idx: u32) !void {
 
 // -------------------------------------------------------- callers / callees
 
-pub fn cmdCallers(app: *App, rt: *const query.Runtime, args: *Args, incoming: bool) !u8 {
+pub fn cmdCallers(app: *App, rt: *const query.Runtime, args: *argsz.Args, incoming: bool) !u8 {
     var pos: [8][]const u8 = undefined;
-    const npos = positionals(args, &pos);
+    const npos = argsz.positionals(args, &pos);
     if (npos == 0) {
         try app.out.print("usage: urig {s} <name> [path]\n", .{if (incoming) "callers" else "callees"});
         return 2;
@@ -536,9 +544,9 @@ pub fn cmdCallers(app: *App, rt: *const query.Runtime, args: *Args, incoming: bo
 
 // ----------------------------------------------------------------- impact
 
-pub fn cmdImpact(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
+pub fn cmdImpact(app: *App, rt: *const query.Runtime, args: *argsz.Args) !u8 {
     var pos: [8][]const u8 = undefined;
-    const npos = positionals(args, &pos);
+    const npos = argsz.positionals(args, &pos);
     if (npos == 0) {
         try app.out.writeAll("usage: urig impact <name> [--limit N] [path]\n");
         return 2;
@@ -547,8 +555,8 @@ pub fn cmdImpact(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
         try app.out.print("no symbol matches `{s}`\n", .{pos[0]});
         return 1;
     };
-    const limit = parseLimit(args, 50);
-    const res = rt.impact(idx);
+    const limit = argsz.parseLimit(args, 50);
+    const res = rt.impact(idx).refs;
     try app.out.print("changing {s} affects {d} symbol(s):\n", .{ rt.g.str(rt.g.symbols[idx].name), res.len });
     for (res[0..@min(res.len, limit)]) |r| try printSymbolLine(app, rt, r);
     if (res.len > limit) try app.out.print("… {d} more\n", .{res.len - limit});
@@ -557,9 +565,9 @@ pub fn cmdImpact(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
 
 // ------------------------------------------------------------------ trace
 
-pub fn cmdTrace(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
+pub fn cmdTrace(app: *App, rt: *const query.Runtime, args: *argsz.Args) !u8 {
     var pos: [8][]const u8 = undefined;
-    const npos = positionals(args, &pos);
+    const npos = argsz.positionals(args, &pos);
     if (npos < 2) {
         try app.out.writeAll("usage: urig trace <a> <b> [path]\n");
         return 2;
@@ -606,15 +614,12 @@ pub fn cmdCycles(app: *App, rt: *const query.Runtime) !u8 {
     return 0;
 }
 
-pub fn cmdDead(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
-    const limit = parseLimit(args, 30);
+pub fn cmdDead(app: *App, rt: *const query.Runtime, args: *argsz.Args) !u8 {
+    const limit = argsz.parseLimit(args, 30);
     var total: u32 = 0;
     var shown: usize = 0;
-    for (rt.g.symbols, 0..) |s, idx| {
-        if (rt.callersOf(@intCast(idx)).len > 0) continue;
-        if (s.flags & graph.SymbolFlags.is_test != 0) continue;
-        const name = rt.g.str(s.name);
-        if (isEntryName(name)) continue;
+    for (rt.g.symbols, 0..) |_, idx| {
+        if (!findings.isDeadExport(rt, @intCast(idx))) continue;
         total += 1;
         if (shown < limit) {
             try printSymbolLine(app, rt, @intCast(idx));
@@ -626,16 +631,8 @@ pub fn cmdDead(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
     return 0;
 }
 
-fn isEntryName(name: []const u8) bool {
-    const entries = [_][]const u8{ "main", "_start", "WinMain", "init", "deinit", "constructor", "destructor" };
-    for (entries) |e| {
-        if (std.mem.eql(u8, e, name)) return true;
-    }
-    return false;
-}
-
-pub fn cmdFindings(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
-    const limit = parseLimit(args, findings.max_report);
+pub fn cmdFindings(app: *App, rt: *const query.Runtime, args: *argsz.Args) !u8 {
+    const limit = argsz.parseLimit(args, findings.max_report);
     const rep = findings.Report.compute(rt);
     const g = &rt.g;
 
@@ -681,8 +678,8 @@ pub fn cmdFindings(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
 
 // ------------------------------------------------------------------ brief
 
-pub fn cmdBrief(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
-    const diff_path = flagValue(args, "--diff") orelse {
+pub fn cmdBrief(app: *App, rt: *const query.Runtime, args: *argsz.Args) !u8 {
+    const diff_path = argsz.flagValue(args, "--diff") orelse {
         try app.out.writeAll("usage: urig brief --diff <file> [path]\n");
         return 2;
     };
@@ -691,52 +688,21 @@ pub fn cmdBrief(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
         return 1;
     };
     const g = &rt.g;
-    var changed: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, content, '\n');
-    while (it.next()) |line| {
-        var p: ?[]const u8 = null;
-        if (std.mem.startsWith(u8, line, "+++ b/")) {
-            p = line[6..];
-        } else if (std.mem.startsWith(u8, line, "+++ ")) {
-            p = line[4..];
-        }
-        if (p) |raw| {
-            const trimmed = std.mem.trim(u8, raw, " \t\r");
-            if (trimmed.len > 0 and !std.mem.eql(u8, trimmed, "/dev/null")) {
-                // dedupe
-                var dup = false;
-                for (changed.items) |c| {
-                    if (std.mem.eql(u8, c, trimmed)) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) changed.append(app.alloc, trimmed) catch break;
-            }
-        }
-    }
-    if (changed.items.len == 0) {
+    const changed = try json.changedPaths(app.alloc, content);
+    if (changed.len == 0) {
         try app.out.writeAll("brief: no changed files found in diff\n");
         return 0;
     }
 
     // map changed paths to indexed files (exact or suffix match)
     var touched: std.ArrayList(u32) = .empty;
-    for (changed.items) |cp| {
-        var hit: ?u32 = null;
-        for (g.files, 0..) |f, i| {
-            const fp = g.str(f.path);
-            if (std.mem.eql(u8, fp, cp) or std.mem.endsWith(u8, fp, cp) or std.mem.endsWith(u8, cp, fp)) {
-                hit = @intCast(i);
-                break;
-            }
-        }
-        if (hit) |h| touched.append(app.alloc, h) catch break;
+    for (changed) |cp| {
+        if (json.matchIndexedFile(rt, cp)) |h| touched.append(app.alloc, h) catch break;
     }
 
     const rep = findings.Report.compute(rt);
     try app.out.print("brief — {d} changed path(s), {d} indexed of {d} files, {d} symbols\n", .{
-        changed.items.len, touched.items.len, g.files.len, g.symbols.len,
+        changed.len, touched.items.len, g.files.len, g.symbols.len,
     });
     try app.out.writeAll("touched files:\n");
     for (touched.items[0..@min(touched.items.len, 15)]) |fi| {
@@ -783,22 +749,22 @@ pub fn cmdBrief(app: *App, rt: *const query.Runtime, args: *Args) !u8 {
 
 // ----------------------------------------------------------- serve and mcp
 
-fn cmdServe(app: *App, args: *Args) !u8 {
-    const port_str = flagValue(args, "--port");
+fn cmdServe(app: *App, args: *argsz.Args) !u8 {
+    const port_str = argsz.flagValue(args, "--port");
     const port: u16 = if (port_str) |p| std.fmt.parseInt(u16, p, 10) catch default_port else default_port;
-    const host: []const u8 = flagValue(args, "--host") orelse "127.0.0.1";
+    const host: []const u8 = argsz.flagValue(args, "--host") orelse "127.0.0.1";
     var pos: [8][]const u8 = undefined;
-    const npos = positionals(args, &pos);
-    const path_arg = if (npos >= 1) pos[0] else lastPathArg(args, "serve");
+    const npos = argsz.positionals(args, &pos);
+    const path_arg = if (npos >= 1) pos[0] else argsz.lastPathArg(args, "serve");
     const g = try loadGraph(app, path_arg);
     var rt = try query.Runtime.init(app.arena, g);
     return server.run(app.arena, app.io, app.out, &rt, host, port);
 }
 
-fn cmdMcp(app: *App, args: *Args) !u8 {
+fn cmdMcp(app: *App, args: *argsz.Args) !u8 {
     var pos: [8][]const u8 = undefined;
-    const npos = positionals(args, &pos);
-    const path_arg = if (npos >= 1) pos[0] else lastPathArg(args, "mcp");
+    const npos = argsz.positionals(args, &pos);
+    const path_arg = if (npos >= 1) pos[0] else argsz.lastPathArg(args, "mcp");
     const g = try loadGraph(app, path_arg);
     var rt = try query.Runtime.init(app.arena, g);
     return mcp.run(app.arena, app.io, &rt);

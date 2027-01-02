@@ -6,6 +6,7 @@ const std = @import("std");
 const memory = @import("memory.zig");
 const query = @import("query.zig");
 const cli = @import("cli.zig");
+const json = @import("json.zig");
 
 const protocol_version = "2025-06-18";
 const max_line: usize = 4 * 1024 * 1024;
@@ -49,7 +50,7 @@ pub fn run(arena: *memory.FixedArena, io: std.Io, rt: *query.Runtime) !u8 {
         var fw = std.Io.Writer.fixed(text_buf);
         const handled = dispatch(arena, alloc, io, rt, line, &fw) catch |err| blk: {
             try fw.writeAll("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":");
-            try writeJsonString(&fw, @errorName(err));
+            try json.writeString(&fw, @errorName(err));
             try fw.writeAll("}}");
             break :blk true;
         };
@@ -61,27 +62,10 @@ pub fn run(arena: *memory.FixedArena, io: std.Io, rt: *query.Runtime) !u8 {
     return 0;
 }
 
-fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
-    try w.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            else => {
-                if (c < 0x20) try w.print("\\u{x:0>4}", .{c}) else try w.writeByte(c);
-            },
-        }
-    }
-    try w.writeByte('"');
-}
-
 fn writeId(w: *std.Io.Writer, id: ?std.json.Value) !void {
     if (id) |v| switch (v) {
         .integer => |n| try w.print("{d}", .{n}),
-        .string => |s| try writeJsonString(w, s),
+        .string => |s| try json.writeString(w, s),
         .float => |f| try w.print("{d}", .{f}),
         else => try w.writeAll("null"),
     } else try w.writeAll("null");
@@ -99,7 +83,7 @@ fn respondError(w: *std.Io.Writer, id: ?std.json.Value, code: i64, message: []co
     try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
     try writeId(w, id);
     try w.print(",\"error\":{{\"code\":{d},\"message\":", .{code});
-    try writeJsonString(w, message);
+    try json.writeString(w, message);
     try w.writeAll("}}");
 }
 
@@ -144,9 +128,9 @@ fn dispatch(arena: *memory.FixedArena, alloc: std.mem.Allocator, io: std.Io, rt:
         for (tools, 0..) |t, i| {
             if (i > 0) try bw.writeByte(',');
             try bw.writeAll("{\"name\":");
-            try writeJsonString(&bw, t.name);
+            try json.writeString(&bw, t.name);
             try bw.writeAll(",\"description\":");
-            try writeJsonString(&bw, t.description);
+            try json.writeString(&bw, t.description);
             try bw.writeAll(",\"inputSchema\":");
             try bw.writeAll(t.schema);
             try bw.writeByte('}');
@@ -328,6 +312,6 @@ fn dispatchToolCall(arena: *memory.FixedArena, alloc: std.mem.Allocator, io: std
     try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
     try writeId(w, id);
     try w.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
-    try writeJsonString(w, fw.buffered());
+    try json.writeString(w, fw.buffered());
     try w.print("}}],\"isError\":{s}}}}}", .{if (is_err) "true" else "false"});
 }

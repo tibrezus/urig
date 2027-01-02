@@ -5,6 +5,7 @@ const std = @import("std");
 const graph = @import("graph.zig");
 const memory = @import("memory.zig");
 const lang = @import("lang.zig");
+const builder = @import("builder.zig");
 
 pub const max_search_results: usize = 500;
 pub const max_impact: usize = 256;
@@ -135,33 +136,51 @@ pub const Runtime = struct {
 
     /// All symbols matching `pattern`: '*' is a wildcard, otherwise
     /// case-insensitive substring. Capped and deterministic (by name then file).
+    /// A limit of 0 yields zero rows.
     pub fn search(self: *const Runtime, pattern: []const u8, limit: usize) []const u32 {
         const cap = @min(limit, max_search_results);
+        if (cap == 0) return &.{};
         var res: std.ArrayList(u32) = .empty;
         res.ensureTotalCapacity(self.alloc, cap) catch {};
         if (pattern.len == 0) return res.items;
         const has_star = std.mem.indexOfScalar(u8, pattern, '*') != null;
         for (self.g.symbols, 0..) |s, idx| {
+            if (res.items.len >= cap) break; // cap checked before append
             const name = self.g.str(s.name);
-            const match = if (has_star) globMatch(pattern, name) else containsIgnoreCase(name, pattern);
-            if (!match) continue;
+            if (!matchesPattern(pattern, name, has_star)) continue;
             res.append(self.alloc, @intCast(idx)) catch break;
-            if (res.items.len >= cap) break;
         }
+        std.debug.assert(res.items.len <= cap);
         return res.items;
     }
 
+    /// True total of matches, uncapped: the honest `total` behind
+    /// `truncated` in the JSON surface.
+    pub fn searchTotal(self: *const Runtime, pattern: []const u8) usize {
+        if (pattern.len == 0) return 0;
+        const has_star = std.mem.indexOfScalar(u8, pattern, '*') != null;
+        var n: usize = 0;
+        for (self.g.symbols) |s| {
+            if (matchesPattern(pattern, self.g.str(s.name), has_star)) n += 1;
+        }
+        return n;
+    }
+
+    /// Impact result plus whether the traversal hit its cap: with the cap
+    /// reached, `refs` is a prefix of the true set and `capped` says so.
+    pub const Impact = struct { refs: []const u32, capped: bool = false };
+
     /// Reverse reachability (what is affected by changing `sym`), BFS over
     /// callers. Excludes the seed. Capped at max_impact.
-    pub fn impact(self: *const Runtime, seed: u32) []const u32 {
-        if (seed >= self.g.symbols.len) return &.{};
+    pub fn impact(self: *const Runtime, seed: u32) Impact {
+        if (seed >= self.g.symbols.len) return .{ .refs = &.{} };
         const n = self.g.symbols.len;
-        const visited = self.alloc.alloc(bool, n) catch return &.{};
+        const visited = self.alloc.alloc(bool, n) catch return .{ .refs = &.{} };
         @memset(visited, false);
         var queue: std.ArrayList(u32) = .empty;
         defer queue.deinit(self.alloc);
         var out: std.ArrayList(u32) = .empty;
-        queue.append(self.alloc, seed) catch return &.{};
+        queue.append(self.alloc, seed) catch return .{ .refs = &.{} };
         visited[seed] = true;
         var qi: usize = 0;
         while (qi < queue.items.len) : (qi += 1) {
@@ -171,10 +190,10 @@ pub const Runtime = struct {
                 visited[c] = true;
                 out.append(self.alloc, c) catch break;
                 queue.append(self.alloc, c) catch break;
-                if (out.items.len >= max_impact) return out.items;
+                if (out.items.len >= max_impact) return .{ .refs = out.items, .capped = true };
             }
         }
-        return out.items;
+        return .{ .refs = out.items, .capped = out.items.len >= max_impact };
     }
 
     /// Shortest call path a -> b (BFS over callees). Returns the path
@@ -310,6 +329,10 @@ pub const Runtime = struct {
     }
 };
 
+fn matchesPattern(pattern: []const u8, name: []const u8, has_star: bool) bool {
+    return if (has_star) globMatch(pattern, name) else containsIgnoreCase(name, pattern);
+}
+
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (needle.len > haystack.len) return false;
@@ -336,6 +359,51 @@ test "componentOf derives stable component names" {
     try std.testing.expectEqualStrings("packages/urig", componentOf("packages/urig/src/a.zig"));
     try std.testing.expectEqualStrings("scripts", componentOf("scripts/gen.sh"));
     try std.testing.expectEqualStrings("README.md", componentOf("README.md"));
+}
+
+test "searchTotal counts past the cap and search honours a zero limit" {
+    var arena = memory.FixedArena.init(64 * 1024 * 1024) catch return error.SkipZigTest;
+    defer arena.deinit();
+    var b = builder.Builder.init(&arena) catch return error.SkipZigTest;
+    const f = try b.addFile("gen.zig", 1, 10, 100);
+    for (0..600) |k| {
+        var buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "dup{d:0>4}", .{k});
+        _ = try b.addSymbol(.{ .name = try b.intern(name), .file = f, .line = @intCast(k + 1), .kind = 0, .flags = 0 });
+    }
+    const rt = try Runtime.init(&arena, b.view());
+    try std.testing.expectEqual(@as(usize, 600), rt.searchTotal("dup*"));
+    try std.testing.expectEqual(@as(usize, max_search_results), rt.search("dup*", max_search_results).len);
+    try std.testing.expectEqual(@as(usize, 0), rt.search("dup*", 0).len); // no stray row
+    try std.testing.expectEqual(@as(usize, 7), rt.search("dup*", 7).len);
+}
+
+test "impact reports when the traversal hit its cap" {
+    var arena = memory.FixedArena.init(64 * 1024 * 1024) catch return error.SkipZigTest;
+    defer arena.deinit();
+    var b = builder.Builder.init(&arena) catch return error.SkipZigTest;
+    const f = try b.addFile("chain.zig", 1, 10, 100);
+    // seed <- caller0 <- caller1 <- ... : max_impact + 5 dependents
+    const depth = max_impact + 5;
+    const seed = try b.addSymbol(.{ .name = try b.intern("seed"), .file = f, .line = 1, .kind = 0, .flags = 0 });
+    var prev = seed;
+    for (0..depth) |k| {
+        var buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "caller{d}", .{k});
+        const c = try b.addSymbol(.{ .name = try b.intern(name), .file = f, .line = @intCast(k + 2), .kind = 0, .flags = 0 });
+        try b.addEdge(c, prev);
+        prev = c;
+    }
+    const rt = try Runtime.init(&arena, b.view());
+    const hit = rt.impact(seed);
+    try std.testing.expect(hit.capped);
+    try std.testing.expectEqual(@as(usize, max_impact), hit.refs.len);
+    // a leaf symbol (no callers): empty result, never capped
+    const near = try b.addSymbol(.{ .name = try b.intern("near"), .file = f, .line = 999, .kind = 0, .flags = 0 });
+    const rt2 = try Runtime.init(&arena, b.view());
+    const small = rt2.impact(near);
+    try std.testing.expect(!small.capped);
+    try std.testing.expectEqual(@as(usize, 0), small.refs.len);
 }
 
 test "glob and case-insensitive search helpers" {

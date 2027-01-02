@@ -1,0 +1,1 @@
+{"symbol":"helper","limit":20,"total":5,"truncated":false,"refs":[{"name":"start","kind":"fn","file":"src/alpha.zig","line":3},{"name":"callBoth","kind":"fn","file":"src/calls.zig","line":4},{"name":"testAlpha","kind":"fn","file":"src/alpha.zig","line":13},{"name":"run","kind":"fn","file":"src/beta.zig","line":3},{"name":"calls","kind":"fn","file":"src/calls.zig","line":10}]}

@@ -25,17 +25,31 @@ pub const SymbolFlags = struct {
     pub const exported: u8 = 1 << 0;
     pub const is_test: u8 = 1 << 1;
     pub const generated: u8 = 1 << 2;
+    /// Symbol is a container (struct/enum/union/opaque) whose members carry
+    /// this symbol's index as their parent. Zig AST extractor only.
+    pub const container: u8 = 1 << 3;
+    /// Module entrypoint independent of in-graph callers (e.g. an ESM
+    /// `export default` is consumed by the module system, not by callers in
+    /// this graph). Set by the structural extractor; consulted by the
+    /// language-agnostic dead-export predicate.
+    pub const entrypoint: u8 = 1 << 4;
 };
+
+/// Sentinel parent for file-root symbols (Zig AST extractor). A valid
+/// parent is always a strictly smaller symbol index, so `no_parent` can
+/// never collide with a real container.
+pub const no_parent: u32 = 0xFFFF_FFFF;
 
 pub const SymbolRec = extern struct {
     name: Str,
-    file: u32,
-    line: u32,
-    line_end: u32,
+    sig: Str = Str.empty,
+    file: u32 = 0,
+    line: u32 = 0,
+    line_end: u32 = 0,
+    parent: u32 = no_parent,
     kind: u8 = 0,
     flags: u8 = 0,
     _pad: u16 = 0,
-    sig: Str = Str.empty,
 };
 
 pub const FileRec = extern struct {
@@ -67,7 +81,8 @@ pub const MetaRec = extern struct {
 comptime {
     // Fixed-width on-disk records; the format doc depends on these sizes.
     std.debug.assert(@sizeOf(Str) == 8);
-    std.debug.assert(@sizeOf(SymbolRec) == 32);
+    std.debug.assert(@sizeOf(SymbolRec) == 36);
+    std.debug.assert(@alignOf(SymbolRec) == 4);
     std.debug.assert(@sizeOf(FileRec) == 28);
     std.debug.assert(@sizeOf(EdgeRec) == 8);
     std.debug.assert(@sizeOf(ImportRec) == 8);
@@ -126,6 +141,8 @@ pub const Graph = struct {
 };
 
 test "record sizes are the format contract" {
-    try std.testing.expectEqual(@as(usize, 32), @sizeOf(SymbolRec));
+    try std.testing.expectEqual(@as(usize, 36), @sizeOf(SymbolRec));
+    try std.testing.expectEqual(@as(usize, 4), @alignOf(SymbolRec));
     try std.testing.expectEqual(@as(usize, 28), @sizeOf(FileRec));
+    try std.testing.expectEqual(@as(usize, 28), @offsetOf(SymbolRec, "parent"));
 }
