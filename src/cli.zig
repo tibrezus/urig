@@ -35,7 +35,9 @@ pub fn helpText() []const u8 {
     \\  urig <command> [options] [path]
     \\
     \\INDEXING
-    \\  index [path] [-o FILE]     Build the graph (default .urig/graph.urig)
+    \\  index [path] [-o FILE] [--include-hidden]
+    \\                             Build the graph (default .urig/graph.urig);
+    \\                             --include-hidden also descends into dot-directories
     \\  status [path]              Graph statistics and health
     \\
     \\QUERIES (path defaults to .urig/graph.urig; env URIG_GRAPH overrides)
@@ -149,6 +151,19 @@ pub fn runHandler(app: *App, argv: []const []const u8) !u8 {
     return error.UnknownCommand;
 }
 
+/// Flags that consume the following argument as their value. Argument
+/// walkers skip the value so it is never taken for a path or a positional.
+const value_flags = [_][]const u8{ "--limit", "--diff", "--port", "--host", "-o", "--output" };
+
+/// True when `arg` is a flag that consumes the next argument as its value.
+fn consumesValue(arg: []const u8) bool {
+    std.debug.assert(arg.len > 0);
+    for (value_flags) |f| {
+        if (std.mem.eql(u8, f, arg)) return true;
+    }
+    return false;
+}
+
 fn lastPathArg(args: *Args, cmd: []const u8) ?[]const u8 {
     // Path is the final positional argument for all query commands. Commands
     // with their own leading positionals pass them before the path; the path
@@ -159,10 +174,11 @@ fn lastPathArg(args: *Args, cmd: []const u8) ?[]const u8 {
     var i: usize = 0;
     while (i < items.len) : (i += 1) {
         const a = items[i];
-        if (std.mem.startsWith(u8, a, "--")) {
-            if (std.mem.eql(u8, a, "--limit") or std.mem.eql(u8, a, "--diff") or std.mem.eql(u8, a, "--port") or std.mem.eql(u8, a, "--host")) i += 1;
+        if (consumesValue(a)) {
+            i += 1;
             continue;
         }
+        if (std.mem.startsWith(u8, a, "--")) continue; // valueless flag
         last = a;
     }
     return last;
@@ -174,10 +190,11 @@ fn positionals(args: *Args, out: *[8][]const u8) usize {
     var i: usize = 0;
     while (i < args.items.len and n < out.len) : (i += 1) {
         const a = args.items[i];
-        if (std.mem.startsWith(u8, a, "--")) {
-            if (std.mem.eql(u8, a, "--limit") or std.mem.eql(u8, a, "--diff") or std.mem.eql(u8, a, "--port") or std.mem.eql(u8, a, "--host")) i += 1;
+        if (consumesValue(a)) {
+            i += 1;
             continue;
         }
+        if (std.mem.startsWith(u8, a, "--")) continue; // valueless flag
         out[n] = a;
         n += 1;
     }
@@ -193,6 +210,15 @@ fn flagValue(args: *Args, name: []const u8) ?[]const u8 {
         }
     }
     return null;
+}
+
+/// Presence check for valueless boolean flags (e.g. `--include-hidden`).
+fn hasFlag(args: *Args, name: []const u8) bool {
+    std.debug.assert(name.len > 0);
+    for (args.items) |a| {
+        if (std.mem.eql(u8, a, name)) return true;
+    }
+    return false;
 }
 
 fn parseLimit(args: *Args, default: usize) usize {
@@ -244,13 +270,17 @@ fn cmdIndex(app: *App, args: *Args) !u8 {
     const npos = positionals(args, &pos);
     const root = if (npos >= 1) pos[0] else ".";
     const explicit_out = flagValue(args, "-o") orelse flagValue(args, "--output");
+    // Valueless boolean flag: it consumes no value and must NOT join
+    // `value_flags`, or the argument after it would be swallowed as its
+    // value by positionals()/lastPathArg().
+    const include_hidden = hasFlag(args, "--include-hidden");
 
     var b = builder.Builder.init(app.arena) catch {
         try app.out.writeAll("error: out of arena memory allocating the builder\n");
         return 2;
     };
     var stats: extract.ScanStats = .{};
-    extract.scan(app.arena, app.io, root, &b, &stats) catch |err| {
+    extract.scan(app.arena, app.io, root, include_hidden, &b, &stats) catch |err| {
         try app.out.print("error: scan failed ({t})\n", .{err});
         return 1;
     };
@@ -277,8 +307,8 @@ fn cmdIndex(app: *App, args: *Args) !u8 {
     };
     file.close(app.io);
 
-    try app.out.print("indexed {d} files ({d} unknown skipped, {d} unreadable), {d} symbols, {d} calls, {d} imports\n", .{
-        stats.files_indexed, stats.files_unknown, stats.files_skipped,
+    try app.out.print("indexed {d} files ({d} unknown skipped, {d} unreadable, {d} directories excluded), {d} symbols, {d} calls, {d} imports\n", .{
+        stats.files_indexed, stats.files_unknown, stats.files_skipped, stats.dirs_excluded,
         gv.symbols.len,      gv.edges.len,        gv.imports.len,
     });
     try app.out.print("wrote {s}\n", .{out_path});

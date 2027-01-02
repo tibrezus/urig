@@ -119,6 +119,57 @@ OUT="$("$BIN" files --limit 3 "$GRAPH")"
 check_contains "files lists a zig file" "zig" "$OUT"
 check_contains "files honours --limit" "more" "$OUT"
 
+# ---------------------------------------------------------------- scope rules
+# The graph describes this repository: nested repositories/worktrees,
+# dot-directories and fixture directories below the index root are excluded.
+SCOPE="$WORK/scope"
+mkdir -p "$SCOPE/nested/.git" "$SCOPE/wt" "$SCOPE/.hidden" "$SCOPE/fixtures" \
+         "$SCOPE/src" "$SCOPE/pkg/deep/.git" "$SCOPE/.hiddenrepo/.git"
+echo 'fn scopeMain() void {}' > "$SCOPE/main.zig"
+echo 'fn innerFn() void {}' > "$SCOPE/src/inner.zig"        # ordinary nested dir: must be indexed
+echo 'fn nestedLeak() void {}' > "$SCOPE/nested/leak.zig"
+echo 'gitdir: /elsewhere/main' > "$SCOPE/wt/.git"          # worktree: .git is a FILE
+echo 'fn wtLeak() void {}' > "$SCOPE/wt/leak.zig"
+echo 'fn hiddenLeak() void {}' > "$SCOPE/.hidden/leak.zig"
+echo 'fn fixtureLeak() void {}' > "$SCOPE/fixtures/leak.zig"
+echo 'fn deepLeak() void {}' > "$SCOPE/pkg/deep/leak.zig"  # repo marker at depth 2
+echo 'fn hiddenRepoLeak() void {}' > "$SCOPE/.hiddenrepo/leak.zig" # hidden dir holding a repo
+SCOPE_GRAPH="$WORK/scope.urig"
+
+OUT="$("$BIN" index "$SCOPE" -o "$SCOPE_GRAPH")"
+check_contains "index reports the excluded directory count" "6 directories excluded" "$OUT"
+check_contains "scope default indexes root and ordinary nested dirs" "indexed 2 files" "$OUT"
+check_contains "default indexes an ordinary nested directory" "innerFn" "$("$BIN" query innerFn "$SCOPE_GRAPH")"
+check_contains "default still finds the root file" "scopeMain" "$("$BIN" query scopeMain "$SCOPE_GRAPH")"
+SCOPE_OUT="$("$BIN" query leak "$SCOPE_GRAPH")"
+check_not_contains "default misses nested repository file" "nestedLeak" "$SCOPE_OUT"
+check_not_contains "default misses worktree file" "wtLeak" "$SCOPE_OUT"
+check_not_contains "default misses dot-directory file" "hiddenLeak" "$SCOPE_OUT"
+check_not_contains "default misses fixture file" "fixtureLeak" "$SCOPE_OUT"
+check_not_contains "default misses deep repository file" "deepLeak" "$SCOPE_OUT"
+check_not_contains "default misses hidden nested repository file" "hiddenRepoLeak" "$SCOPE_OUT"
+
+OUT="$("$BIN" index "$SCOPE" --include-hidden -o "$SCOPE_GRAPH")"
+check_contains "include-hidden indexes the dot-directory file" "indexed 3 files" "$OUT"
+check_contains "include-hidden reports the remaining exclusions" "5 directories excluded" "$OUT"
+check_contains "include-hidden finds the hidden file" "hiddenLeak" "$("$BIN" query hiddenLeak "$SCOPE_GRAPH")"
+check_contains "include-hidden keeps ordinary nested dirs indexed" "innerFn" "$("$BIN" query innerFn "$SCOPE_GRAPH")"
+SCOPE_OUT="$("$BIN" query leak "$SCOPE_GRAPH")"
+check_not_contains "include-hidden still misses the nested repository" "nestedLeak" "$SCOPE_OUT"
+check_not_contains "include-hidden still misses the worktree" "wtLeak" "$SCOPE_OUT"
+check_not_contains "include-hidden still misses the fixture directory" "fixtureLeak" "$SCOPE_OUT"
+check_not_contains "include-hidden still misses the deep repository" "deepLeak" "$SCOPE_OUT"
+check_not_contains "include-hidden still prunes a hidden repository" "hiddenRepoLeak" "$SCOPE_OUT"
+
+# The root itself is never pruned even when its basename is a prunable
+# name: tests/fixtures carries the name `fixtures` and is still indexed
+# in full when given as the index root.
+ROOT_GRAPH="$WORK/rootcheck.urig"
+OUT="$("$BIN" index "$ROOT/tests/fixtures" -o "$ROOT_GRAPH")"
+check_contains "fixture-named root reports indexed files" "indexed " "$OUT"
+check_not_contains "fixture-named root indexes a non-zero count" "indexed 0 files" "$OUT"
+check_contains "fixture-named root query finds alpha" "alpha" "$("$BIN" query alpha "$ROOT_GRAPH")"
+
 # ---------------------------------------------------------------- brief
 OUT="$("$BIN" brief --diff "$ROOT/tests/fixtures/sample.diff" "$GRAPH")"
 check_contains "brief names the touched file" "src/alpha.zig" "$OUT"

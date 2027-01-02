@@ -4,7 +4,15 @@ All notable changes to urig are documented in this file. Format: [Keep a Changel
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- `urig index --include-hidden` descends into dot-directories.
+
+### Changed
+
+- Index scope: directories below the index root are now pruned instead of merely filtered per file. A directory is skipped when its name is in the skip list, when it is a dot-directory (unless `--include-hidden`), when its name is a fixture directory (`fixtures`, `__fixtures__`, `testdata`), or when it holds its own `.git` entry — a nested repository, worktree or submodule. The index root is never pruned, so `urig index tests/fixtures/project` still indexes that project.
+- `urig index` prints the number of excluded directories next to the indexed/unknown/unreadable counts.
+- `urig index .` now indexes the repository instead of the checkout inside it. Measured: tibrezus/agents, where 534 of 556 files were a nested git worktree, drops from 556 to 22 indexed files; this repository drops from 19 to 14 (the fixture project under `tests/fixtures/` is no longer indexed).
 
 ## [0.1.0] - Unreleased
 

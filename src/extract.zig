@@ -21,6 +21,22 @@ const skip_dirs = [_][]const u8{
     ".mypy_cache", ".pytest_cache", ".gradle",    ".idea",   ".vscode",
 };
 
+/// Test fixture directories, always excluded below the index root so test
+/// data never enters the graph as production code.
+const fixture_dirs = [_][]const u8{ "fixtures", "__fixtures__", "testdata" };
+
+/// Bound for the nested-repository probe `<name>/.git`: one legal POSIX
+/// name (`std.Io.Dir.max_name_bytes`, 255 on Linux) plus the separator
+/// and the `.git` suffix.
+const max_repo_probe: usize = std.Io.Dir.max_name_bytes + std.fs.path.sep_str.len + ".git".len;
+
+comptime {
+    // Tie the probe bound to a legal POSIX name: exactly NAME_MAX bytes
+    // plus the "/.git" suffix, and far below PATH_MAX.
+    std.debug.assert(max_repo_probe == std.Io.Dir.max_name_bytes + std.fs.path.sep_str.len + ".git".len);
+    std.debug.assert(max_repo_probe <= std.fs.max_path_bytes);
+}
+
 const modifiers = [_][]const u8{
     "pub",          "public",   "private",  "protected", "internal",  "static",
     "export",       "inline",   "noinline", "extern",    "async",     "await",
@@ -35,6 +51,9 @@ pub const ScanStats = struct {
     files_indexed: u32 = 0,
     files_skipped: u32 = 0,
     files_unknown: u32 = 0,
+    /// Directories below the index root that were pruned by a scope rule
+    /// (skip list, hidden, fixture) or because they are nested repositories.
+    dirs_excluded: u32 = 0,
     bytes_scanned: u64 = 0,
     lines_scanned: u64 = 0,
     lang_mask: u64 = 0,
@@ -48,6 +67,7 @@ const Scan = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     b: *builder.Builder,
+    include_hidden: bool = false,
     stats: ScanStats = .{},
     raw_imports: std.ArrayList(RawImport) = .empty,
     file_bufs: std.ArrayList(FileBuf) = .empty,
@@ -55,13 +75,21 @@ const Scan = struct {
     path_map: std.StringHashMap(u32),
 };
 
-pub fn scan(arena: *memory.FixedArena, io: std.Io, root: []const u8, b: *builder.Builder, stats: *ScanStats) !void {
+pub fn scan(
+    arena: *memory.FixedArena,
+    io: std.Io,
+    root: []const u8,
+    include_hidden: bool,
+    b: *builder.Builder,
+    stats: *ScanStats,
+) !void {
     const alloc = arena.allocator();
     var s: Scan = .{
         .arena = arena,
         .alloc = alloc,
         .io = io,
         .b = b,
+        .include_hidden = include_hidden,
         .name_map = std.StringHashMap(u32).init(alloc),
         .path_map = std.StringHashMap(u32).init(alloc),
     };
@@ -80,50 +108,122 @@ fn walkAndExtract(s: *Scan, root: []const u8) !void {
     };
     defer dir.close(s.io);
 
-    var walker = try dir.walk(s.alloc);
-    while (try walker.next(s.io)) |entry| {
-        if (entry.kind != .file) continue;
-        const path = entry.path;
-        if (shouldSkip(path)) continue;
+    // Selective walker: a directory is entered explicitly, so a pruned
+    // subtree never yields entries at all. The walker's own stack is the
+    // worklist — there is no manual recursion — and its depth is bounded
+    // by the file-system path limit; pruning keeps the open directory
+    // handles to the depth currently being walked. The root itself is
+    // never an entry, hence never pruned.
+    var walker = try std.Io.Dir.walkSelectively(dir, s.alloc);
+    defer walker.deinit();
 
-        const spec = lang.byPath(path) orelse {
-            s.stats.files_unknown += 1;
-            continue;
-        };
-        if (s.stats.bytes_scanned >= max_total_source_bytes) {
-            s.stats.files_skipped += 1;
+    while (try walker.next(s.io)) |entry| {
+        if (entry.kind == .directory) {
+            std.debug.assert(entry.path.len > 0);
+            std.debug.assert(entry.basename.len > 0);
+            if (pruneDirByName(entry.basename, s.include_hidden) or containsRepoMarker(s, entry)) {
+                s.stats.dirs_excluded += 1;
+                continue;
+            }
+            try walker.enter(s.io, entry);
             continue;
         }
+        if (entry.kind != .file) continue;
+        try indexFile(s, dir, entry.path);
+    }
+}
 
-        const content = dir.readFileAlloc(s.io, path, s.alloc, .limited(max_file_bytes)) catch {
-            s.stats.files_skipped += 1;
-            continue;
-        };
-        const lines = countLines(content);
-        const file_idx = try s.b.addFile(path, @backingInt(spec.id), lines, @intCast(content.len));
+/// One file: skip by rule, classify by extension, read bounded, extract.
+fn indexFile(s: *Scan, dir: std.Io.Dir, path: []const u8) !void {
+    std.debug.assert(path.len > 0); // walker file paths are never empty
+    if (shouldSkip(path)) return;
 
-        const cleaned = try cleanSource(s.alloc, spec, content);
-        const sym_start: u32 = @intCast(s.b.symbols.items.len);
-        const count = extractSymbols(s, spec, path, file_idx, lines, cleaned);
-        s.b.files.items[file_idx].sym_start = sym_start;
-        s.b.files.items[file_idx].sym_count = count;
+    const spec = lang.byPath(path) orelse {
+        s.stats.files_unknown += 1;
+        return;
+    };
+    if (s.stats.bytes_scanned >= max_total_source_bytes) {
+        s.stats.files_skipped += 1;
+        return;
+    }
 
-        extractImports(s, spec, file_idx, content);
-        try s.file_bufs.append(s.alloc, .{ .file = file_idx, .cleaned = cleaned });
+    const content = dir.readFileAlloc(s.io, path, s.alloc, .limited(max_file_bytes)) catch {
+        s.stats.files_skipped += 1;
+        return;
+    };
+    const lines = countLines(content);
+    const file_idx = try s.b.addFile(path, @backingInt(spec.id), lines, @intCast(content.len));
 
-        s.stats.files_indexed += 1;
-        s.stats.bytes_scanned += content.len;
-        s.stats.lines_scanned += lines;
-        s.stats.lang_mask |= @as(u64, 1) << @intCast(@backingInt(spec.id));
+    const cleaned = try cleanSource(s.alloc, spec, content);
+    const sym_start: u32 = @intCast(s.b.symbols.items.len);
+    const count = extractSymbols(s, spec, path, file_idx, lines, cleaned);
+    s.b.files.items[file_idx].sym_start = sym_start;
+    s.b.files.items[file_idx].sym_count = count;
+
+    extractImports(s, spec, file_idx, content);
+    try s.file_bufs.append(s.alloc, .{ .file = file_idx, .cleaned = cleaned });
+
+    s.stats.files_indexed += 1;
+    s.stats.bytes_scanned += content.len;
+    s.stats.lines_scanned += lines;
+    s.stats.lang_mask |= @as(u64, 1) << @intCast(@backingInt(spec.id));
+}
+
+/// Pure name-based scope rule for directories below the index root. Order
+/// matters: the skip list wins first, so `.git` (and the other dotted cache
+/// names it shares the list with) stays excluded even with `--include-hidden`;
+/// dot-directories come next and honour the flag; fixture names prune last,
+/// unconditionally.
+fn pruneDirByName(name: []const u8, include_hidden: bool) bool {
+    std.debug.assert(name.len > 0); // walker basenames are never empty
+    if (matchesAny(&skip_dirs, name)) return true;
+    if (std.mem.startsWith(u8, name, ".")) return !include_hidden;
+    return matchesAny(&fixture_dirs, name);
+}
+
+fn matchesAny(list: []const []const u8, name: []const u8) bool {
+    std.debug.assert(list.len > 0); // rule tables are never empty
+    // Note: `name` may be empty — splitScalar yields empty components for
+    // leading or doubled separators, and no table entry is empty.
+    for (list) |candidate| {
+        if (std.mem.eql(u8, candidate, name)) return true;
+    }
+    return false;
+}
+
+/// True when the directory entry holds its own `.git` entry: a nested
+/// repository, worktree or submodule checkout. The probe goes through the
+/// entry's own directory handle with one bounded two-component path — no
+/// root-relative path building, no descent into the subtree.
+fn containsRepoMarker(s: *Scan, entry: std.Io.Dir.Walker.Entry) bool {
+    std.debug.assert(entry.kind == .directory);
+    // A walker entry name is a real file-system name, bounded by NAME_MAX;
+    // the probe buffer is sized for exactly that plus the marker suffix.
+    std.debug.assert(entry.basename.len <= std.Io.Dir.max_name_bytes);
+
+    var probe: [max_repo_probe]u8 = undefined;
+    const marker = ".git";
+    @memcpy(probe[0..entry.basename.len], entry.basename);
+    @memcpy(probe[entry.basename.len..][0..std.fs.path.sep_str.len], std.fs.path.sep_str);
+    @memcpy(probe[entry.basename.len + std.fs.path.sep_str.len ..][0..marker.len], marker);
+    const probe_len = entry.basename.len + std.fs.path.sep_str.len + marker.len;
+    if (entry.dir.statFile(s.io, probe[0..probe_len], .{})) |_| {
+        return true; // the `.git` entry exists
+    } else |err| switch (err) {
+        // Nothing to find: the plain has-no-repository answer.
+        error.FileNotFound, error.NotDir => return false,
+        // Marker state UNKNOWN (permissions, I/O failure). Never descend
+        // into a directory whose repository status could not be determined:
+        // prune it and let `dirs_excluded` report the exclusion.
+        else => return true,
     }
 }
 
 fn shouldSkip(path: []const u8) bool {
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |comp| {
-        for (skip_dirs) |d| {
-            if (std.mem.eql(u8, comp, d)) return true;
-        }
+        if (matchesAny(&skip_dirs, comp)) return true;
+        if (matchesAny(&fixture_dirs, comp)) return true;
     }
     return false;
 }
@@ -630,4 +730,57 @@ test "cleanSource blanks comments and strings but keeps newlines" {
     try std.testing.expect(std.mem.indexOf(u8, out, "fake") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "real") != null);
     try std.testing.expectEqual(std.mem.count(u8, src, "\n"), std.mem.count(u8, out, "\n"));
+}
+
+test "pruneDirByName excludes skip, hidden and fixture directory names" {
+    // skip_dirs names prune regardless of --include-hidden ...
+    try std.testing.expect(pruneDirByName(".git", false));
+    try std.testing.expect(pruneDirByName(".git", true)); // .git is always excluded
+    try std.testing.expect(pruneDirByName("node_modules", false));
+    try std.testing.expect(pruneDirByName("node_modules", true));
+    try std.testing.expect(pruneDirByName("zig-out", true));
+    // ... including the dotted cache names shared with the skip list
+    try std.testing.expect(pruneDirByName(".zig-cache", true));
+    try std.testing.expect(pruneDirByName(".venv", true));
+    // dot-directories honour --include-hidden
+    try std.testing.expect(pruneDirByName(".agents", false));
+    try std.testing.expect(pruneDirByName(".github", false));
+    try std.testing.expect(pruneDirByName(".harmostes", false));
+    try std.testing.expect(!pruneDirByName(".agents", true));
+    try std.testing.expect(!pruneDirByName(".github", true));
+    // fixture names prune unconditionally
+    try std.testing.expect(pruneDirByName("fixtures", false));
+    try std.testing.expect(pruneDirByName("fixtures", true));
+    try std.testing.expect(pruneDirByName("__fixtures__", false));
+    try std.testing.expect(pruneDirByName("testdata", true));
+    // ordinary directories are entered
+    try std.testing.expect(!pruneDirByName("src", false));
+    try std.testing.expect(!pruneDirByName("src", true));
+    try std.testing.expect(!pruneDirByName("fixtures_project", true)); // prefix must not match
+}
+
+test "shouldSkip agrees with the directory rules on file paths" {
+    try std.testing.expect(shouldSkip("node_modules/pkg/index.js"));
+    try std.testing.expect(shouldSkip("src/.git/config"));
+    try std.testing.expect(shouldSkip("tests/fixtures/project/src/alpha.zig"));
+    try std.testing.expect(shouldSkip("src/__fixtures__/helpers.ts"));
+    try std.testing.expect(shouldSkip("testdata/inputs.py"));
+    try std.testing.expect(!shouldSkip("src/alpha.zig"));
+    try std.testing.expect(!shouldSkip("README.md"));
+}
+
+test "shouldSkip file rules match the unconditional directory rules" {
+    // Iterate the real tables so a future entry cannot silently drift:
+    // every skip/fixture name prunes its directory AND skips any file path
+    // carrying it as a component. The dot rule is deliberately absent from
+    // shouldSkip: it is conditional (--include-hidden) and lives at the
+    // directory level.
+    const all_rules = skip_dirs ++ fixture_dirs;
+    for (all_rules) |name| {
+        var buf: [64]u8 = undefined;
+        const file_path = try std.fmt.bufPrint(&buf, "a/{s}/b.zig", .{name});
+        try std.testing.expect(shouldSkip(file_path));
+        try std.testing.expect(pruneDirByName(name, true));
+    }
+    try std.testing.expect(!shouldSkip("a/.agents/b.zig"));
 }
