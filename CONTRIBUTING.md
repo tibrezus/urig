@@ -22,7 +22,7 @@ Thanks for helping. This page is the long form of [AGENTS.md](AGENTS.md); the in
 
 ## Code style
 
-[design discipline](https://github.com/tibrezus/urig/wiki/reference/discipline-rules) is the rulebook. Summary:
+[design discipline](https://github.com/tibrezus/urig/wiki/discipline-rules) is the rulebook. Summary:
 
 - Safety first, then performance, then developer experience.
 - Assert arguments, pre/postconditions, and invariants; split compound assertions.
@@ -48,7 +48,7 @@ v0.1 language support is a declarative registry record consumed by the generic s
 1. Open a `language_request` issue describing the language (extensions, comment and string syntax, import forms, symbol keywords, a sample repository).
 2. Add a record to the registry in `src/lang.zig`: name, extensions, comment/string tokens, import patterns, symbol keywords.
 3. Add a fixture snippet plus a behavior test next to the extractor fixtures, asserting symbols, imports, and at least one call edge on the fixture.
-4. Add the language to the table in [languages](https://github.com/tibrezus/urig/wiki/reference/languages) (extensions and import detection).
+4. Add the language to the table in [languages](https://github.com/tibrezus/urig/wiki/languages) (extensions and import detection).
 5. Run the preflight from the PR process and open the PR with the `language-support` label.
 
 ## Documentation truth rule

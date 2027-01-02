@@ -17,7 +17,7 @@ CI (`.github/workflows/ci.yml`) runs exactly these checks, then a smoke test tha
 
 1. **Zero external dependencies.** Pure Zig standard library only. Never add a dependency to `build.zig.zon`. Static binary release.
 2. **Zero heap allocation after startup.** One fixed-size virtual memory reservation at process start (`src/memory.zig`); all data structures live in that arena. Graph files are mmap-read zero-copy; slices point into the mapped pages. No per-operation allocator, no heap growth at runtime.
-3. **Design discipline** ([discipline rules](https://github.com/tibrezus/urig/wiki/reference/discipline-rules)): no recursion (iterative bounded worklists), bounded loops and fixed-size buffers, explicit control flow, assertions (average at least two per function), functions at most 70 lines, full-word naming, comptime over runtime.
+3. **Design discipline** ([discipline rules](https://github.com/tibrezus/urig/wiki/discipline-rules)): no recursion (iterative bounded worklists), bounded loops and fixed-size buffers, explicit control flow, assertions (average at least two per function), functions at most 70 lines, full-word naming, comptime over runtime.
 
 Reviewers reject PRs that violate an invariant even when tests pass.
 
@@ -38,8 +38,8 @@ feat: incremental sync (#12)
 
 ## Where docs live
 
-- Surface references, kept in sync with `src/` in the same PR that changes behavior: the wiki reference pages `reference/cli`, `reference/http-api`, `reference/mcp`, `reference/graph-schema` (byte layout of URIG1).
-- Project-level design lives in the GitHub wiki (https://github.com/tibrezus/urig/wiki): `explanation/architecture`, `explanation/extraction`, `explanation/design-discipline`, `explanation/roadmap`, `reference/languages`. These are living pages: when a design decision changes, edit the page (and link to the section you changed) — the wiki git history preserves the older reasoning. There are no ADRs and no decision records. This repository keeps no `docs/` folder.
+- Surface references, kept in sync with `src/` in the same PR that changes behavior: the wiki reference pages `cli`, `http-api`, `mcp`, `graph-schema` (byte layout of URIG1).
+- Project-level design lives in the GitHub wiki (https://github.com/tibrezus/urig/wiki): `architecture`, `extraction`, `design-discipline`, `roadmap`, `languages` (wiki page titles; the wiki repo keeps them under `explanation/` and `reference/`, but GitHub flattens the page URLs to the basename). These are living pages: when a design decision changes, edit the page (and link to the section you changed) — the wiki git history preserves the older reasoning. There are no ADRs and no decision records. This repository keeps no `docs/` folder.
 
 ## What not to touch
 
