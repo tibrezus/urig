@@ -1,22 +1,23 @@
-//! URIG1 binary format: header + fixed-width sections + string table.
+//! URIG2 binary format: header + fixed-width sections + string table.
 //! Little-endian, 8-byte aligned section starts, designed for mmap zero-copy
-//! reads (see docs/graph-schema.md and ADR-0002).
+//! reads. URIG2 adds `SymbolRec.parent` (container scope, 36-byte records);
+//! URIG1 files are rejected at load (graphs are generated, never committed).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const graph = @import("graph.zig");
 const memory = @import("memory.zig");
 
-pub const magic = "URIG1\x00\x00\x00";
-pub const version: u32 = 1;
+pub const magic = "URIG2\x00\x00\x00";
+pub const version: u32 = 2;
 pub const header_size: usize = 128;
 
 comptime {
-    if (builtin.cpu.arch.endian() != .little) @compileError("URIG1 is little-endian; big-endian targets unsupported");
+    if (builtin.cpu.arch.endian() != .little) @compileError("URIG2 is little-endian; big-endian targets unsupported");
 }
 
 pub const Header = struct {
-    version: u32 = 1,
+    version: u32 = 2,
     flags: u32 = 0,
     n_files: u32 = 0,
     n_symbols: u32 = 0,
@@ -182,10 +183,13 @@ pub fn view(mapped: []const u8) LoadError!graph.Graph {
         try checkStr(&g, f.path);
         if (f.sym_start > g.symbols.len or f.sym_count > g.symbols.len - f.sym_start) return error.Corrupt;
     }
-    for (g.symbols) |s| {
+    for (g.symbols, 0..) |s, i| {
         if (s.file >= g.files.len) return error.Corrupt;
         try checkStr(&g, s.name);
         try checkStr(&g, s.sig);
+        // parent is the sentinel (file-root symbol) or a strictly smaller
+        // index: containers are always emitted before their members.
+        if (s.parent != graph.no_parent and s.parent >= i) return error.Corrupt;
     }
     for (g.edges) |e| {
         if (e.caller >= g.symbols.len or e.callee >= g.symbols.len) return error.Corrupt;
@@ -219,15 +223,61 @@ fn sectionTyped(mapped: []const u8, off: u64, count: u32, elem_size: usize) Load
 }
 
 test "header roundtrip" {
-    const h: Header = .{ .version = 1, .n_files = 4, .n_symbols = 42, .off_files = 512 };
+    const h: Header = .{ .version = 2, .n_files = 4, .n_symbols = 42, .off_files = 512 };
     const enc = encodeHeader(h);
     const dec = try decodeHeader(&enc);
     try std.testing.expectEqual(h.n_symbols, dec.n_symbols);
     try std.testing.expectEqual(h.off_files, dec.off_files);
+    try std.testing.expectEqual(@as(u32, 2), dec.version);
 }
 
 test "decodeHeader rejects bad magic and truncation" {
     var buf: [header_size]u8 = @splat(0);
     try std.testing.expectError(error.BadMagic, decodeHeader(&buf));
     try std.testing.expectError(error.Truncated, decodeHeader(buf[0..10]));
+}
+
+// Minimal on-disk graph builder for view() corruption tests: header plus
+// one file and `syms` symbols, no edges/imports/meta.
+fn encodeMiniGraph(buf: []u8, syms: []const graph.SymbolRec) []const u8 {
+    var strings: [16]u8 = @splat(0);
+    @memcpy(strings[0..3], "abc");
+    var files = [_]graph.FileRec{.{ .path = .{ .off = 0, .len = 3 }, .lines = 1, .sym_start = 0, .sym_count = @intCast(syms.len) }};
+    const h: Header = .{
+        .n_files = 1,
+        .n_symbols = @intCast(syms.len),
+        .strings_len = 8,
+        .off_strings = header_size,
+        .off_files = header_size + 8,
+        .off_symbols = header_size + 8 + 32, // files padded to 8
+        .off_edges = header_size + 8 + 32 + syms.len * @sizeOf(graph.SymbolRec),
+        .off_imports = header_size + 8 + 32 + syms.len * @sizeOf(graph.SymbolRec),
+        .off_meta = header_size + 8 + 32 + syms.len * @sizeOf(graph.SymbolRec),
+    };
+    const head = encodeHeader(h);
+    @memcpy(buf[0..header_size], &head);
+    @memcpy(buf[header_size .. header_size + 8], strings[0..8]);
+    @memcpy(buf[header_size + 8 .. header_size + 8 + @sizeOf(graph.FileRec)], std.mem.sliceAsBytes(&files));
+    @memcpy(buf[header_size + 40 .. header_size + 40 + syms.len * @sizeOf(graph.SymbolRec)], std.mem.sliceAsBytes(syms));
+    return buf[0 .. header_size + 40 + syms.len * @sizeOf(graph.SymbolRec)];
+}
+
+test "view enforces parent < index for container members" {
+    var buf: [512]u8 = @splat(0);
+    const syms = [_]graph.SymbolRec{
+        .{ .name = .{ .off = 0, .len = 3 }, .line = 1, .parent = graph.no_parent, .kind = 1, .flags = graph.SymbolFlags.container },
+        .{ .name = .{ .off = 0, .len = 3 }, .line = 2, .parent = 0, .kind = 0 },
+    };
+    const bytes = encodeMiniGraph(&buf, &syms);
+    _ = try view(bytes); // container at 0, member at 1: valid
+    var bad = syms;
+    bad[1].parent = 1; // self-parent
+    const bytes2 = encodeMiniGraph(&buf, &bad);
+    try std.testing.expectError(error.Corrupt, view(bytes2));
+    bad[1].parent = 5; // forward reference beyond the symbol count
+    const bytes3 = encodeMiniGraph(&buf, &bad);
+    try std.testing.expectError(error.Corrupt, view(bytes3));
+    bad[1].parent = graph.no_parent; // sentinel stays legal
+    const bytes4 = encodeMiniGraph(&buf, &bad);
+    _ = try view(bytes4);
 }

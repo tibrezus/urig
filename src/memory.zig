@@ -2,7 +2,9 @@
 //! startup and carved up by bump allocation.
 //!
 //! The process reserves ONE fixed-size virtual memory arena at startup and
-//! never calls the OS for memory again. Nothing is ever freed: bump
+//! never calls the OS for memory again; the only exception is the .zig
+//! parser's per-file thread stack, reserved and released around each parse.
+//! Nothing is ever freed: bump
 //! allocation only. The reservation is virtual, so unused pages cost nothing
 //! until touched.
 //!

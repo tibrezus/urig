@@ -5,7 +5,7 @@
 ## Guarantees
 
 - **Zero external dependencies.** Pure Zig standard library. Nothing to download at build time, one static binary to ship.
-- **Zero heap allocation.** One fixed-size virtual memory reservation at process start; every data structure lives in that arena. Graph files are mmap-read zero-copy: slices point into the mapped pages. No per-operation allocator.
+- **Zero heap allocation.** One fixed-size virtual memory reservation at process start; every data structure lives in that arena. Graph files are mmap-read zero-copy: slices point into the mapped pages. No per-operation allocator; the sole exception is the .zig parser's per-file thread stack, reserved from the OS and released when the parse ends.
 - **Design discipline.** Assertions, no recursion, bounded loops and fixed-size buffers, explicit control flow. Rules: [discipline rules](https://github.com/tibrezus/urig/wiki/discipline-rules).
 
 ## Quick start
@@ -33,6 +33,7 @@ Index and query the current repository:
 ./zig-out/bin/urig dead --limit 20               # dead exports
 ./zig-out/bin/urig findings                      # all design-problem findings
 ./zig-out/bin/urig brief --diff changed.patch    # one-screen review brief
+./zig-out/bin/urig findings --json               # machine-readable JSON on stdout
 ```
 
 Serve humans and agents:
@@ -66,7 +67,7 @@ Five detail levels for humans and agents: L0 overview (counts, languages, compon
 
 ## Architecture in five lines
 
-`main.zig` parses argv and dispatches. `memory.zig` reserves the fixed arena. `lang.zig` and `extract.zig` scan sources into symbols and edges. `graph.zig` builds the model and indices; `format.zig` reads and writes the URIG1 binary format over mmap. `query.zig`, `findings.zig`, `server.zig`, and `mcp.zig` answer questions against the in-memory graph. Full map and data flow: [architecture](https://github.com/tibrezus/urig/wiki/architecture).
+`main.zig` parses argv and dispatches. `memory.zig` reserves the fixed arena. `lang.zig` and `extract.zig` scan sources into symbols and edges; `.zig` files go through `zig.zig` (std.zig.Ast): real declarations, container-scoped symbols, and import-scoped call resolution with no global name fallback. `graph.zig` builds the model and indices; `format.zig` reads and writes the URIG2 binary format over mmap. `query.zig`, `findings.zig`, `server.zig`, and `mcp.zig` answer questions against the in-memory graph; `json.zig` renders the deterministic `--json` output of the query verbs. Full map and data flow: [architecture](https://github.com/tibrezus/urig/wiki/architecture).
 
 ## Languages
 
@@ -83,7 +84,7 @@ v0.1.0, unreleased. Scope: core graph, CLI, MCP, HTTP/WebUI, pi extension, gener
 | [CLI reference](https://github.com/tibrezus/urig/wiki/cli) | Every command, flags, path arguments, `URIG_GRAPH` |
 | [HTTP API](https://github.com/tibrezus/urig/wiki/http-api) | HTTP API and embedded WebUI behind `urig serve` |
 | [MCP server](https://github.com/tibrezus/urig/wiki/mcp) | MCP tools behind `urig mcp` |
-| [Graph schema](https://github.com/tibrezus/urig/wiki/graph-schema) | URIG1 byte-level graph schema |
+| [Graph schema](https://github.com/tibrezus/urig/wiki/graph-schema) | URIG2 byte-level graph schema |
 | [Architecture](https://github.com/tibrezus/urig/wiki/architecture) | Module map, data flow, memory model, format and WebUI rationale, threat model |
 | [Languages](https://github.com/tibrezus/urig/wiki/languages) | Language table, extraction depth, how to add a language |
 | [Discipline rules](https://github.com/tibrezus/urig/wiki/discipline-rules) | Checkable engineering rules for this codebase |

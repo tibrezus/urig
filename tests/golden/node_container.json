@@ -1,0 +1,1 @@
+{"name":"Point","kind":"type","file":"src/shapes.zig","line":3,"line_end":14,"scope":null,"flags":["exported","container"],"sig":"pub const Point = struct {","callers":[],"callees":[],"members":[{"name":"init","kind":"fn","file":"src/shapes.zig","line":7},{"name":"move","kind":"fn","file":"src/shapes.zig","line":11}]}

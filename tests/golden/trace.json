@@ -1,0 +1,1 @@
+{"from":"start","to":"helper","found":true,"path":[{"name":"start","kind":"fn","file":"src/alpha.zig","line":3},{"name":"helper","kind":"fn","file":"src/alpha.zig","line":8}]}
