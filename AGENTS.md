@@ -11,7 +11,7 @@ zig build -Doptimize=ReleaseSafe
 zig fmt --check src build.zig
 ```
 
-CI (`.github/workflows/ci.yml`) runs exactly these checks, then a smoke test that indexes this repository and reads the overview from the resulting graph.
+CI (`.github/workflows/ci.yml`) runs these checks, each unit suite in Debug and ReleaseSafe, the black-box integration suite (`tests/integration.sh`) against a ReleaseSafe build and against the static musl binary, and cross-compiles the remaining targets.
 
 ## Non-negotiable invariants
 
