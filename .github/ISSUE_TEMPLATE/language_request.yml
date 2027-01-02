@@ -4,7 +4,7 @@ labels: [language-support]
 body:
   - type: markdown
     attributes:
-      value: v0.1 language support is a registry record consumed by the generic structural extractor. See [docs/languages.md](https://github.com/tibrezus/urig/blob/main/docs/languages.md).
+      value: v0.1 language support is a registry record consumed by the generic structural extractor. See [supported languages](https://github.com/tibrezus/urig/wiki/languages).
   - type: input
     id: language
     attributes:
